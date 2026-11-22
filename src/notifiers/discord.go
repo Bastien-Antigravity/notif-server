@@ -83,7 +83,7 @@ func NewDiscordSender(discordConf map[string]string, confName string, logger log
 		discordUrl: discordUrl,
 		logLevel:   logLevel,
 		logger:     logger,
-		client:     &http.Client{Timeout: 15 * time.Second},
+		client:     &http.Client{Timeout: 8 * time.Second},
 	}, nil
 }
 

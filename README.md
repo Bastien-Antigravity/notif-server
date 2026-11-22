@@ -26,7 +26,7 @@ tags:
     - **Real-Time Telemetry**: Dynamic provider health states (`Initialized`, `Operational`, `Degraded`, `Unavailable`, `Stopped`), queue depth, delivery/failure counts, and drop counters via `/api/v1/status` and gRPC `GetStatus`.
 - **Architectural Hardening**:
     - **Stable Identity**: Host-based tracking (strips dynamic ports).
-    - **Graceful Lifecycle**: Live hot-reload with sequential queue draining and idempotent shutdown.
+    - **Stateless In-Memory Design & Zero-Loss Queue Draining**: The gateway is intentionally stateless and in-memory by design; "zero-loss" refers strictly to **live hot-reload and graceful shutdown queue draining** of the in-memory provider channels (`NotifChan` and per-provider worker queues) before old workers exit.
     - **Secret Isolation & Sanitization**: Instantiation-time credential decryption (immutable senders), deny-by-default config masking for `web-interface`/OpenMFE, kernel-confined Gmail attachments (`os.OpenRoot`), and centralized secret redaction (`src/sanitizer`).
     - **Resource Protection**: 10-minute idle pruning and tracked load-shedding during spikes.
 - **Universal Standards**: Adheres strictly to ecosystem Triple-Block headers, 4-block imports, and `VERSION.txt` single-source versioning.

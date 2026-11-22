@@ -87,7 +87,7 @@ func NewMatrixSender(matrixConf map[string]string, confName string, logger log_i
 		matrixUrl: matrixUrl,
 		logLevel:  logLevel,
 		logger:    logger,
-		client:    &http.Client{Timeout: 15 * time.Second},
+		client:    &http.Client{Timeout: 8 * time.Second},
 	}, nil
 }
 

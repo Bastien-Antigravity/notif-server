@@ -100,6 +100,7 @@ type Notifier struct {
 	stopOnce         sync.Once
 	isStopping       bool
 	droppedIngestion atomic.Uint64
+	dispatchTimeout  time.Duration
 	processWg        sync.WaitGroup
 	workersWg        sync.WaitGroup
 	OnUpdate         func()
@@ -110,17 +111,18 @@ type Notifier struct {
 // NewNotifier creates a new instance of the notification service.
 func NewNotifier(appConfig *toolbox_config.AppConfig, logger log_interfaces.Logger, parentName string) *Notifier {
 	curNotifier := &Notifier{
-		Name:           parentName,
-		appConfig:      appConfig,
-		Logger:         logger,
-		NotifChan:      make(chan *utils.NotifMessage, 100),
-		TagToSenderMap: make(map[string]interfaces.INotifSender),
-		senderQueues:   make(map[string]chan *utils.NotifMessage),
-		senderMetrics:  make(map[string]*senderMetrics),
-		workerDone:     make(map[string]chan struct{}),
-		currentConf:    make(map[string]map[string]string),
-		levelToTags:    make(map[string][]string),
-		shutdown:       make(chan struct{}),
+		Name:            parentName,
+		appConfig:       appConfig,
+		Logger:          logger,
+		NotifChan:       make(chan *utils.NotifMessage, 100),
+		TagToSenderMap:  make(map[string]interfaces.INotifSender),
+		senderQueues:    make(map[string]chan *utils.NotifMessage),
+		senderMetrics:   make(map[string]*senderMetrics),
+		workerDone:      make(map[string]chan struct{}),
+		currentConf:     make(map[string]map[string]string),
+		levelToTags:     make(map[string][]string),
+		shutdown:        make(chan struct{}),
+		dispatchTimeout: 30 * time.Second,
 	}
 
 	curNotifier.Logger.AddMetadata("component", "notifier")
@@ -694,9 +696,15 @@ func (notifier *Notifier) startSenderWorker(tag string, sender interfaces.INotif
 	if tag == "" {
 		tag = sender.GetTag()
 	}
+	notifier.mu.RLock()
+	timeout := notifier.dispatchTimeout
+	notifier.mu.RUnlock()
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
 	for msg := range queue {
 		// Each dispatch has a 30s timeout to prevent hanging the worker
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		if err := sender.SendMessage(ctx, msg.Message, msg.Attachment, notifier.Name); err != nil {
 			if metrics != nil {
 				metrics.recordFailure(err)
@@ -711,7 +719,10 @@ func (notifier *Notifier) startSenderWorker(tag string, sender interfaces.INotif
 
 			if defaultSender != nil && tag != defaultTag && msg.Level != "FALLBACK" {
 				fallbackText := fmt.Sprintf("⚠️ [Notification Fallback] Provider '%s' failed to deliver alert: %v\nOriginal message: %s", tag, err, msg.Message)
-				if fbErr := defaultSender.SendMessage(ctx, fallbackText, msg.Attachment, "fallback"); fbErr != nil {
+				fbCtx, fbCancel := context.WithTimeout(context.Background(), 20*time.Second)
+				fbErr := defaultSender.SendMessage(fbCtx, fallbackText, msg.Attachment, "fallback")
+				fbCancel()
+				if fbErr != nil {
 					if defaultMetrics != nil {
 						defaultMetrics.recordFailure(fbErr)
 					}

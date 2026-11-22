@@ -783,3 +783,80 @@ func TestReloadAndRegisterAfterStopAreSafe(t *testing.T) {
 		n.InitDefaultProviders()
 	})
 }
+
+// -----------------------------------------------------------------------------
+
+type timeoutPrimarySender struct {
+	tag string
+}
+
+func (m *timeoutPrimarySender) SendMessage(ctx context.Context, msg, to, subject string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (m *timeoutPrimarySender) GetTag() string      { return m.tag }
+func (m *timeoutPrimarySender) GetLogLevel() string { return "INFO" }
+
+type ctxCheckingFallbackSender struct {
+	mu          sync.Mutex
+	tag         string
+	called      bool
+	ctxErrAtRun error
+	hasDeadline bool
+	lastMsg     string
+}
+
+func (m *ctxCheckingFallbackSender) SendMessage(ctx context.Context, msg, to, subject string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.called = true
+	m.ctxErrAtRun = ctx.Err()
+	_, m.hasDeadline = ctx.Deadline()
+	m.lastMsg = msg
+	return ctx.Err()
+}
+
+func (m *ctxCheckingFallbackSender) GetTag() string      { return m.tag }
+func (m *ctxCheckingFallbackSender) GetLogLevel() string { return "INFO" }
+
+// -----------------------------------------------------------------------------
+
+func TestFallbackAfterPrimaryContextTimeout(t *testing.T) {
+	ac, err := toolbox_config.LoadConfig("standalone", nil)
+	require.NoError(t, err)
+	n := NewNotifier(ac, testLogger, "FallbackTimeoutTest")
+	n.mu.Lock()
+	n.dispatchTimeout = 40 * time.Millisecond
+	n.mu.Unlock()
+	defer n.Stop()
+
+	// 1. Register primary sender that blocks until its worker ctx expires
+	primary := &timeoutPrimarySender{tag: "discord_slow"}
+	n.RegisterSender(primary)
+
+	// 2. Register default fallback telegram sender that inspects the context it receives
+	fallback := &ctxCheckingFallbackSender{tag: "telegram"}
+	n.RegisterSender(fallback)
+
+	// 3. Dispatch alert to primary sender
+	err = n.Notify(&utils.NotifMessage{
+		Message: "Critical alert during primary timeout",
+		Tags:    []string{"discord_slow"},
+	})
+	require.NoError(t, err)
+
+	// 4. Verify fallback sender is invoked with a fresh, non-expired context
+	assert.Eventually(t, func() bool {
+		fallback.mu.Lock()
+		defer fallback.mu.Unlock()
+		return fallback.called
+	}, 2*time.Second, 15*time.Millisecond, "Fallback sender must be called after primary context deadline expires")
+
+	fallback.mu.Lock()
+	defer fallback.mu.Unlock()
+	assert.NoError(t, fallback.ctxErrAtRun, "Fallback sender must receive a fresh non-expired context")
+	assert.True(t, fallback.hasDeadline, "Fallback context must carry its own timeout deadline")
+	assert.Contains(t, fallback.lastMsg, "[Notification Fallback]")
+	assert.Contains(t, fallback.lastMsg, "Critical alert during primary timeout")
+}
