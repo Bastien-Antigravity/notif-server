@@ -17,8 +17,7 @@ KEY PARAMETERS:
 import (
 	"fmt"
 
-	notifMsg "github.com/Bastien-Antigravity/notif-server/src/schemas/capnp"
-
+	capnp_notifier "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/schemas/notifier"
 	"github.com/Bastien-Antigravity/universal-logger/src/utils"
 
 	capnplib "capnproto.org/go/capnp/v3"
@@ -48,7 +47,7 @@ func (notifNcapHandler *NotifNcapHandler) NotifNcapSerialize(notifMessage *utils
 		return nil
 	}
 
-	notifObj, err := notifMsg.NewRootNotifierMsg(memSeg)
+	notifObj, err := capnp_notifier.NewRootNotifierMsg(memSeg)
 	if err != nil {
 		return nil
 	}
@@ -82,7 +81,7 @@ func DeserializeNotifMsg(data []byte) (*utils.NotifMessage, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to unmarshal packed message: %v", err)
 	}
-	goObj, err := notifMsg.ReadRootNotifierMsg(capnpMessage)
+	goObj, err := capnp_notifier.ReadRootNotifierMsg(capnpMessage)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read root message: %v", err)
 	}

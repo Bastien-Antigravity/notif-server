@@ -6,7 +6,7 @@
 - **Exposed Capability**: `notif_server`
   - **TCP Ingestion Protocol**: (`appConfig.GetListenAddr("notif_server")`) — framed TCP ingestion via `safe-socket`
   - **gRPC Service & Control**: (`appConfig.GetGRPCListenAddr("notif_server")`) — Protobuf ingestion and management
-  - **REST & OpenMFE**: (`appConfig.GetRESTAddr("notif_server")`) — HTTP REST management (`/api/v1/contracts`), embedded schemas (`notif_service.proto`, `notif_server.proto`, `notifier.capnp`), and OpenMFE host (`#notif-tabs-bar`)
+  - **REST & OpenMFE**: (`appConfig.GetRESTAddr("notif_server")`) — HTTP REST management (`/api/v1/contracts`), embedded `.proto` schemas (`notif_service.proto`, `notif_server.proto`) + canonical `notifier.capnp` SSoT (`microservice-toolbox/go/pkg/schemas/notifier`), and OpenMFE host (`#notif-tabs-bar`)
 - **Downstream Integrations**: `web-interface`, Telegram, Discord APIs
 - **Libraries**: `microservice-toolbox`, `universal-logger`, `distributed-config`
 - **Configuration Link**: `standalone.yaml -> ../docker-deployment/modes/local/config/native.yaml`
@@ -58,4 +58,5 @@ go test -v ./...
    - **Controlled Idempotent Shutdown**: `Notifier.Stop()` (guarded by `sync.Once`) sets `isStopping`, rejects new `Notify()` / `Reload()` / `RegisterSender()` calls, drains `NotifChan` into provider queues (`processWg`), closes all provider queues, and awaits full worker termination (`workersWg`).
    - **Real-Time Health & Drop Metrics**: `GetActiveNotifiers()` computes live states (`Initialized`, `Operational`, `Degraded`, `Unavailable`, `Stopped`) from consecutive delivery failures and queue saturation (>=80%), and exposes `delivered`, `failed`, `dropped`, and `queue_depth` counters through `Controller.GetStatus()` and gRPC/REST `/api/v1/status`.
    - **OpenMFE Management UI (`src/rest/mfe.js`)**: Renders live status/telemetry, per-worker health badges, write-only password inputs for masked secrets, rate-throttled inline toast notifications (auto-pausing non-error toasts during >5/10s bursts), and targeted single-provider testing (`POST /api/v1/notif/test` with optional `"tag"` routed exclusively without triggering level broadcasts).
+10. **Canonical Platform Schemas SSoT & Contract Reflection**: `notifier.capnp` (and `logger.capnp`) are owned exclusively by `microservice-toolbox` (`go/pkg/schemas/notifier` -> `NotifierCapnpSchema`, `schemas/platform/notifier.capnp`). Always consume `NotifierCapnpSchema` via `spec.ExtractCapnpOperations(...)` for `GET /api/v1/contracts` and `ServiceSpec` publication; never duplicate `notifier.capnp` locally or import `notif-server/src/schemas/capnp`.
 

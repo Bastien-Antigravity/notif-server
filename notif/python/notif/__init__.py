@@ -39,7 +39,7 @@ class NotifClient:
     Dispatches direct, multi-channel notifications to notif-server.
     """
 
-    def __init__(self, target_addr: str = "127.0.0.1:1027", lib_path: Optional[str] = None):
+    def __init__(self, target_addr: str = "", lib_path: Optional[str] = None):
         if not target_addr:
             raise ValueError("target_addr cannot be empty")
         self.target_addr = target_addr

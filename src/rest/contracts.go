@@ -23,9 +23,9 @@ import (
 
 	notif_core "github.com/Bastien-Antigravity/notif-server/src/core"
 	"github.com/Bastien-Antigravity/notif-server/src/grpc_control"
-	capnp_notifier "github.com/Bastien-Antigravity/notif-server/src/schemas/capnp"
 	notif_proto "github.com/Bastien-Antigravity/notif-server/src/schemas/protobuf"
 
+	capnp_notifier "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/schemas/notifier"
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 	toolbox_spec "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/spec"
 )
@@ -177,7 +177,7 @@ func BuildExchangeContracts(
 			Framing:   "4-byte BE length header + HelloMsg Cap'n Proto handshake + packed NotifierMsg",
 			Auth:      "SafeSocket tcp-hello handshake identity",
 			Summary:   "Persistent zero-copy Cap'n Proto ingestion stream routing incoming alerts into worker pools by explicit tag or log-level fallback.",
-			Source:    "notif-server/src/schemas/capnp/notifier.capnp (go:embed) + server/connection.go",
+			Source:    "microservice-toolbox/go/pkg/schemas/notifier/notifier.capnp (go:embed SSoT) + notif-server/src/server/connection.go",
 			Peers: []toolbox_spec.ContractPeer{
 				{Service: "microservice-toolbox / safe-socket clients", Role: "producer", Description: "Streams serialized NotifierMsg frames over persistent TCP sockets"},
 			},
