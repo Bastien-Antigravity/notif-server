@@ -408,7 +408,7 @@ class NotifServerMFE extends BaseElementClass {
         if (this.dom.statusText) this.dom.statusText.innerText = statusLabel;
         if (this.dom.statusTextInner) this.dom.statusTextInner.innerText = statusLabel;
 
-        const date = this.statusData.timestamp ? new Date(this.statusData.timestamp * 1000).toLocaleString() : '—';
+        const date = this.statusData.timestamp ? new Date(this.statusData.timestamp * 1000).toLocaleString([], { timeZone: 'UTC' }) + ' UTC' : '—';
         const d = this.statusData.details || {};
         const activeCount = d.active_notifiers || '0';
         const healthyCount = d.healthy_notifiers || activeCount;

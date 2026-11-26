@@ -7,6 +7,7 @@ tags:
 - '#type/overview'
 - '#state/active'
 - '#ai/ignore'
+- '#zone/3-fleet'
 ---
 # 🏗️ Architecture Overview
 
