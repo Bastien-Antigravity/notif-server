@@ -1,20 +1,20 @@
 package sanitizer
 
-/*
-ESSENTIAL PROCESS:
-Provides the standard, exhaustive security sanitization and secret-redaction library for notif-server.
-Enforces deny-by-default config exposure for web-interface, strips injection characters from headers
-and filenames, and scrubs credentials from logs and error telemetry.
-
-DATA FLOW:
-1. Input: Raw config key/values, email headers, attachment filenames, or transport error strings.
-2. Logic: Applies explicit allowlist checks, control-character stripping, and regex/literal secret scrubbing.
-3. Output: Safe strings guaranteed free of credential leaks or MIME/CRLF injection vectors.
-
-KEY PARAMETERS:
-- MaskedPlaceholder: Canonical masked string ("********") returned to UIs for write-only secrets.
-- publicConfigFields: Explicit per-provider allowlist of non-sensitive configuration keys.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Provides the standard, exhaustive security sanitization and secret-redaction library for notif-server.
+// Enforces deny-by-default config exposure for web-interface, strips injection characters from headers
+// and filenames, and scrubs credentials from logs and error telemetry.
+//
+// DATA FLOW:
+// 1. Input: Raw config key/values, email headers, attachment filenames, or transport error strings.
+// 2. Logic: Applies explicit allowlist checks, control-character stripping, and regex/literal secret scrubbing.
+// 3. Output: Safe strings guaranteed free of credential leaks or MIME/CRLF injection vectors.
+//
+// KEY PARAMETERS:
+// - MaskedPlaceholder: Canonical masked string ("********") returned to UIs for write-only secrets.
+// - publicConfigFields: Explicit per-provider allowlist of non-sensitive configuration keys.
+// =============================================================================
 
 import (
 	"path/filepath"

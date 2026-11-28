@@ -1,26 +1,30 @@
 package main
 
-/*
-ESSENTIAL PROCESS:
-Application entry point for the notif-server.
-Initializes configuration, logging, and the core notification engine.
-Manages the server lifecycle and graceful shutdown.
-
-DATA FLOW:
-1. Load config -> Initialize Universal Logger.
-2. Bootstrap Notifier core with handlers.
-3. Start TCP Ingestion Server and Management Interfaces.
-4. Integrate with Tele-Remote for Telegram control.
-*/
-
-// [SCAN] Role: Developer | Source: main.go | State: Active
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Application entry point for the notif-server daemon.
+// Initializes configuration, logging, pre-flight Telegram token verification,
+// and the core notification engine. Manages the dual-protocol server lifecycle
+// and graceful shutdown.
+// Failure Policy: Fail-Fast at cold boot on invalid configuration or rejected
+// credentials; redact secrets on all transport error logs.
+//
+// DATA FLOW:
+// 1. Bootstrap AppConfig and Universal Logger via microservice-toolbox.
+// 2. Verify Telegram Bot Token with secret-redacted error reporting.
+// 3. Initialize Notifier engine, Controller, TCP/gRPC Server, REST API, and Tele-Remote.
+// 4. Publish ServiceSpec and ExchangeContracts to web-interface and await shutdown signal.
+//
+// KEY PARAMETERS:
+// - appConfig: Validated ecosystem configuration (VERSION.txt SSoT).
+// - uniLog: Unified logger instance.
+// =============================================================================
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -28,6 +32,7 @@ import (
 
 	notif_core "github.com/Bastien-Antigravity/notif-server/src/core"
 	"github.com/Bastien-Antigravity/notif-server/src/rest"
+	"github.com/Bastien-Antigravity/notif-server/src/sanitizer"
 	"github.com/Bastien-Antigravity/notif-server/src/server"
 	"github.com/Bastien-Antigravity/notif-server/src/telegram"
 
@@ -47,26 +52,24 @@ func main() {
 	appConfig, uniLog := toolbox_bootstrap.BootstrapService("notif-server", "store")
 	defer uniLog.Close()
 
-	uniLog.Info("Starting Notif Server...")
+	uniLog.Info("Starting Notif Server v%s...", appConfig.GetVersion())
 
-	// Pre-flight check: ensure Telegram token is working before starting the process (fail-fast)
+	// 2. Pre-flight check: verify Telegram token before starting listeners
 	verifyTelegramConfig(appConfig, uniLog)
 
-	// Create Notifier with injected logger and toolbox AppConfig
+	// 3. Create Notifier with injected logger and toolbox AppConfig
+	// Explicitly unbind the local notification queue on notif-server's own logger to prevent
+	// an infinite feedback recursion loop [NS-1] or unread local channel saturation.
+	uniLog.SetLocalNotifQueue(nil)
 	notifObject := notif_core.NewNotifier(appConfig, uniLog, "notif-server")
 	uniLog.Info("Notifier '%s' initialized", notifObject.Name)
 
-	// Note: We do NOT bind uniLog.SetLocalNotifQueue(notifObject.NotifChan) here to prevent
-	// an infinite feedback recursion loop where notif-server's internal drop/error logs
-	// are re-ingested as inbound alerts [NS-1].
-
-	// Create Controller Abstraction
 	controller := notif_core.NewController(notifObject)
 
-	// 4. Start Notification Server
+	// 4. Initialize Notification Server (TCP Cap'n Proto + gRPC Protobuf)
 	srv := server.NewServer(appConfig, uniLog, notifObject, controller)
 
-	// 5. Start Management Interfaces (REST)
+	// 5. Start Management Interfaces (REST + OpenMFE)
 	restAddr, err := appConfig.GetRESTAddr("notif_server")
 	if err != nil {
 		uniLog.Critical("Failed to resolve REST address for notif_server: %v", err)
@@ -81,14 +84,8 @@ func main() {
 		}
 	}()
 
-	// 6. Initialize Lifecycle Manager
+	// 6. Initialize Lifecycle Manager & Publish Service Specification (with OpenMFE bundle URL)
 	lm := toolbox_lifecycle.NewManagerWithLogger(uniLog)
-
-	tcpAddr, _ := appConfig.GetListenAddr("notif_server")
-	grpcAddr, _ := appConfig.GetGRPCListenAddr("notif_server")
-	_, tcpPort, _ := net.SplitHostPort(tcpAddr)
-	_, grpcPort, _ := net.SplitHostPort(grpcAddr)
-	_, restPort, _ := net.SplitHostPort(restAddr)
 
 	_ = toolbox_spec.PublishWithLifecycle(appConfig, uniLog, lm, "notif_server", toolbox_spec.ServiceSpec{
 		Name:        "Notif Server",
@@ -99,18 +96,19 @@ func main() {
 		Category:    "Base Fleet",
 		Priority:    30,
 		Icon:        "fa-bell",
-		Description: "Multi-channel alerting daemon dispatching events across Telegram, Discord, and Webhooks via TCP, gRPC, and REST.",
+		Description: "Multi-channel alerting daemon dispatching events across Telegram, Discord, Matrix, and Gmail via TCP, gRPC, and REST.",
 		Protocol:    "TCP, gRPC & REST",
-		Framing:     fmt.Sprintf("Port %s TCP / Port %s gRPC / Port %s REST", tcpPort, grpcPort, restPort),
+		Framing:     "Port %s TCP / Port %s REST / Port %s gRPC",
 		DocLink:     "obsidian-brain/06-Microservices/Notif-Server-Hub.md",
 		Contracts:   rest.BuildExchangeContracts(appConfig, nil, []string{"telegram", "discord", "gmail", "matrix"}),
 	})
 
-	// 8. Bind Tele-Remote dynamic control menus
+	// 7. Bind Tele-Remote dynamic control menus via thread-safe SetOnUpdate
 	telegram.SetupTelegram(appConfig, controller, uniLog, func(cb func()) {
-		notifObject.OnUpdate = cb
+		notifObject.SetOnUpdate(cb)
 	}, lm)
 
+	// 8. Start TCP & gRPC Ingestion Server
 	go func() {
 		if err := srv.Start(); err != nil {
 			uniLog.Critical("Server failed: %v", err)
@@ -147,7 +145,7 @@ func verifyTelegramConfig(appConfig *toolbox_config.AppConfig, logger log_interf
 		url = notifCap.URL
 	}
 	if token == "" {
-		logger.Critical("❌ No Telegram bot token configured in capabilities.notif_server; failing fast")
+		logger.Critical("No Telegram bot token configured in capabilities.notif_server; failing fast")
 		os.Exit(1)
 	}
 	if url == "" {
@@ -156,26 +154,31 @@ func verifyTelegramConfig(appConfig *toolbox_config.AppConfig, logger log_interf
 
 	plainToken, err := appConfig.DecryptSecret(token)
 	if err != nil {
-		logger.Critical("❌ Failed to decrypt Telegram bot token: %v; failing fast", err)
+		logger.Critical("Failed to decrypt Telegram bot token: %s; failing fast", sanitizer.RedactSecrets(err.Error(), token))
 		os.Exit(1)
 	}
 
-	logger.Info("🔍 Verifying Telegram Bot Token...")
+	logger.Info("Verifying Telegram Bot Token...")
 	ok, username, err := verifyTelegramToken(url, plainToken)
 	if err != nil {
-		logger.Warning("Telegram token verification connection error: %v", err)
+		logger.Warning("Telegram token verification connection error: %s", sanitizer.RedactSecrets(err.Error(), plainToken))
 		return
 	}
 	if !ok {
-		logger.Critical("❌ Telegram API verification failed: %s; failing fast", username)
+		logger.Critical("Telegram API verification failed: %s; failing fast", sanitizer.RedactSecrets(username, plainToken))
 		os.Exit(1)
 	}
-	logger.Info("✅ Telegram Bot Token verified successfully (%s)!", username)
+	logger.Info("Telegram Bot Token verified successfully (%s)!", username)
 }
 
 // -----------------------------------------------------------------------------
 
+var telegramVerifyClient = &http.Client{
+	Timeout: 8 * time.Second,
+}
+
 // verifyTelegramToken validates a Telegram bot token against the getMe endpoint.
+// Any transport or URL error is scrubbed via sanitizer.RedactSecrets so the bot token never leaks.
 func verifyTelegramToken(baseURL, token string) (bool, string, error) {
 	trimmedToken := strings.TrimSpace(token)
 	if trimmedToken == "" {
@@ -189,13 +192,13 @@ func verifyTelegramToken(baseURL, token string) (bool, string, error) {
 
 	req, err := http.NewRequestWithContext(ctx, "GET", apiURL, nil)
 	if err != nil {
-		return false, "", fmt.Errorf("failed to create request: %w", err)
+		return false, "", fmt.Errorf("failed to create request: %s", sanitizer.RedactSecrets(err.Error(), trimmedToken))
 	}
 	req.Header.Set("User-Agent", "Bastien-Antigravity/NotifServer")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := telegramVerifyClient.Do(req)
 	if err != nil {
-		return false, "", fmt.Errorf("connection error: %w", err)
+		return false, "", fmt.Errorf("connection error: %s", sanitizer.RedactSecrets(err.Error(), trimmedToken))
 	}
 	if resp == nil {
 		return false, "", fmt.Errorf("empty response received")
@@ -204,7 +207,7 @@ func verifyTelegramToken(baseURL, token string) (bool, string, error) {
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return false, "", fmt.Errorf("failed to read response: %w", err)
+		return false, "", fmt.Errorf("failed to read response: %s", sanitizer.RedactSecrets(err.Error(), trimmedToken))
 	}
 
 	var res struct {
@@ -215,12 +218,12 @@ func verifyTelegramToken(baseURL, token string) (bool, string, error) {
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(body, &res); err != nil {
-		return false, "", fmt.Errorf("failed to parse response (HTTP %d): %s", resp.StatusCode, string(body))
+		return false, "", fmt.Errorf("failed to parse response (HTTP %d): %s", resp.StatusCode, sanitizer.RedactSecrets(string(body), trimmedToken))
 	}
 
 	if res.OK {
 		return true, fmt.Sprintf("@%s", res.Result.Username), nil
 	}
 
-	return false, res.Description, nil
+	return false, sanitizer.RedactSecrets(res.Description, trimmedToken), nil
 }

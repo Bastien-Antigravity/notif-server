@@ -1,26 +1,29 @@
-// -----------------------------------------------------------------------------
+// =============================================================================
 // ESSENTIAL PROCESS:
 // C++ RAII facade and header-only wrapper for notif-server direct alert dispatch,
 // binding to the libnotif CGO shared object.
+// Failure Policy: Fail-Fast with std::invalid_argument on empty target_addr;
+// capture and free C ABI error string on RPC failure.
 //
 // DATA FLOW:
 // C++ Application -> NotificationClient -> libnotif C ABI -> gRPC (Port 1027) -> notif-server
 //
 // KEY PARAMETERS:
 // - target_addr: Target gRPC address (host:port) of notif-server.
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 #ifndef NOTIF_NOTIFICATION_CLIENT_HPP
 #define NOTIF_NOTIFICATION_CLIENT_HPP
 
+#include <stdexcept>
 #include <string>
 #include <vector>
-#include <stdexcept>
-#include <sstream>
 
 #include "../libnotif/libnotif.h"
 
 namespace notif {
+
+// -----------------------------------------------------------------------------
 
 class NotificationClient {
 public:
@@ -31,9 +34,13 @@ public:
         }
     }
 
+    // -------------------------------------------------------------------------
+
     ~NotificationClient() {
         closed_ = true;
     }
+
+    // -------------------------------------------------------------------------
 
     void SetTimeout(double seconds) {
         if (seconds > 0) {
@@ -41,13 +48,19 @@ public:
         }
     }
 
+    // -------------------------------------------------------------------------
+
     bool Send(const std::string &message, const std::vector<std::string> &tags = {}) {
         return SendWithAttachment("", message, "", tags);
     }
 
+    // -------------------------------------------------------------------------
+
     bool SendAlert(const std::string &level, const std::string &message, const std::vector<std::string> &tags = {}) {
         return SendWithAttachment(level, message, "", tags);
     }
+
+    // -------------------------------------------------------------------------
 
     bool SendWithAttachment(const std::string &level, const std::string &message,
                             const std::string &attachment,
@@ -87,9 +100,13 @@ public:
         return true;
     }
 
+    // -------------------------------------------------------------------------
+
     void Close() {
         closed_ = true;
     }
+
+    // -------------------------------------------------------------------------
 
     const std::string &TargetAddr() const { return target_addr_; }
     const std::string &LastError() const { return last_error_; }

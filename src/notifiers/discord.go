@@ -1,21 +1,23 @@
 package notifiers
 
-/*
-ESSENTIAL PROCESS:
-Implements the Discord notification sender via Webhooks.
-Executes HTTP POST requests to Discord with exponential backoff.
-Dispatches operational and delivery messages through the ecosystem Universal Logger.
-
-DATA FLOW:
-1. NewDiscordSender parses and decrypts the webhook URL once at instantiation.
-2. Marshals message into JSON with "content" field.
-3. Posts to the Discord Webhook URL with retry backoff.
-4. Logs dispatch lifecycle and delivery results through Logger.
-
-KEY PARAMETERS:
-- discordUrl: The decrypted direct Discord Webhook URL.
-- logger: Unified logger instance for operational messages.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Implements the Discord notification sender via Webhooks.
+// Executes HTTP POST requests to Discord with exponential backoff.
+// Dispatches operational and delivery messages through the ecosystem Universal Logger.
+// Failure Policy: Retry-Backoff (3 attempts with 8s HTTP timeout); redact webhook
+// URL on all transport errors.
+//
+// DATA FLOW:
+// 1. NewDiscordSender parses and decrypts the webhook URL once at instantiation.
+// 2. Marshals message into JSON with "content" field.
+// 3. Posts to the Discord Webhook URL with retry backoff.
+// 4. Logs dispatch lifecycle and delivery results through Logger.
+//
+// KEY PARAMETERS:
+// - discordUrl: The decrypted direct Discord Webhook URL.
+// - logger: Unified logger instance for operational messages.
+// =============================================================================
 
 import (
 	"bytes"

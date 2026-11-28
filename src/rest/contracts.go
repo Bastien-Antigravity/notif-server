@@ -1,21 +1,21 @@
 package rest
 
-/*
-ESSENTIAL PROCESS:
-Constructs exhaustive, microservice-authored Exchange Contracts for notif-server
-across HTTP/REST, gRPC (NotifService + NotifControlService), SafeSocket TCP with
-Cap'n Proto (NotifierMsg), and outbound Tele-Remote / Alerting providers.
-
-DATA FLOW:
-1. Embeds notif_service.proto, notif_server.proto, and notifier.capnp directly.
-2. Enriches contracts with live active notifiers and supported provider types.
-3. Serves GET /api/v1/contracts and populates ServiceSpec.Contracts at boot.
-
-KEY PARAMETERS:
-- appConfig: Optional AppConfig resolving TCP/gRPC/REST ports dynamically.
-- notifiers: Active runtime dispatcher statuses.
-- supportedTypes: Supported provider types reported by controller.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Constructs exhaustive, microservice-authored Exchange Contracts for notif-server
+// across HTTP/REST, gRPC (NotifService + NotifControlService), SafeSocket TCP with
+// Cap'n Proto (NotifierMsg), and outbound Tele-Remote / Alerting providers.
+//
+// DATA FLOW:
+// 1. Embeds notif_service.proto, notif_server.proto, and notifier.capnp directly.
+// 2. Enriches contracts with live active notifiers and supported provider types.
+// 3. Serves GET /api/v1/contracts and populates ServiceSpec.Contracts at boot.
+//
+// KEY PARAMETERS:
+// - appConfig: Optional AppConfig resolving TCP/gRPC/REST ports and VERSION.txt dynamically.
+// - notifiers: Active runtime dispatcher statuses.
+// - supportedTypes: Supported provider types reported by controller.
+// =============================================================================
 
 import (
 	"net/http"
@@ -25,8 +25,8 @@ import (
 	"github.com/Bastien-Antigravity/notif-server/src/grpc_control"
 	notif_proto "github.com/Bastien-Antigravity/notif-server/src/schemas/protobuf"
 
-	capnp_notifier "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/schemas/notifier"
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
+	capnp_notifier "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/schemas/notifier"
 	toolbox_spec "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/spec"
 )
 
@@ -228,7 +228,11 @@ func (h *RESTHandler) handleContracts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	version := notif_core.ServerVersion
-	if statusResp, err := h.control.GetStatus(r.Context(), &grpc_control.GetStatusRequest{}); err == nil && statusResp != nil && statusResp.Version != "" {
+	if h.appConfig != nil {
+		if v := h.appConfig.GetVersion(); v != "" {
+			version = v
+		}
+	} else if statusResp, err := h.control.GetStatus(r.Context(), &grpc_control.GetStatusRequest{}); err == nil && statusResp != nil && statusResp.Version != "" {
 		version = statusResp.Version
 	}
 

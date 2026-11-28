@@ -225,3 +225,54 @@ func TestSendTestNotificationTargetedProvider(t *testing.T) {
 		t.Fatalf("expected targeted test to route to discord_ops, got %q", ctrl.lastTargetedTo)
 	}
 }
+
+func TestReloadConfigRequiresPostAndOversizedBodyRejected(t *testing.T) {
+	ctrl := &mockNotifControl{}
+	h := NewRESTHandler(ctrl, &mockNotifLogger{})
+
+	// 1. GET /api/v1/config/reload must be rejected with 405 Method Not Allowed
+	getReq := httptest.NewRequest(http.MethodGet, "/api/v1/config/reload", nil)
+	getRR := httptest.NewRecorder()
+	h.Handler().ServeHTTP(getRR, getReq)
+	if getRR.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 Method Not Allowed for GET /api/v1/config/reload, got %d", getRR.Code)
+	}
+
+	// 2. POST /api/v1/config/reload must succeed with 200 OK
+	postReq := httptest.NewRequest(http.MethodPost, "/api/v1/config/reload", nil)
+	postRR := httptest.NewRecorder()
+	h.Handler().ServeHTTP(postRR, postReq)
+	if postRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK for POST /api/v1/config/reload, got %d", postRR.Code)
+	}
+
+	// 3. Oversized body (>1 MB) on POST /api/v1/config/alerting/set must return 400 Bad Request
+	hugeBody := bytes.NewBufferString(`{"platform":"discord","key":"URL","value":"` + strings.Repeat("a", (1<<20)+1024) + `"}`)
+	hugeReq := httptest.NewRequest(http.MethodPost, "/api/v1/config/alerting/set", hugeBody)
+	hugeRR := httptest.NewRecorder()
+	h.Handler().ServeHTTP(hugeRR, hugeReq)
+	if hugeRR.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for oversized JSON body, got %d", hugeRR.Code)
+	}
+}
+
+func TestNotifHandlerOpenMFEBundleEndpoints(t *testing.T) {
+	h := NewRESTHandler(&mockNotifControl{}, &mockNotifLogger{})
+
+	for _, path := range []string{"/static/js/mfe-loader.js", "/static/mfe.js"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rr := httptest.NewRecorder()
+		h.Handler().ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("expected 200 OK from %s, got %d", path, rr.Code)
+		}
+		if ct := rr.Header().Get("Content-Type"); !strings.Contains(ct, "application/javascript") {
+			t.Fatalf("expected application/javascript Content-Type from %s, got %q", path, ct)
+		}
+		body := rr.Body.String()
+		if !strings.Contains(body, "notif-server-mfe") || !strings.Contains(body, "NotifServerMFE") {
+			t.Fatalf("expected embedded OpenMFE component registration in %s", path)
+		}
+	}
+}

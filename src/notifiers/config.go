@@ -1,20 +1,22 @@
 package notifiers
 
-/*
-ESSENTIAL PROCESS:
-Provides configuration map key lookup utilities for notification senders.
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Provides configuration map key lookup utilities for notification senders.
+//
+// DATA FLOW:
+// 1. Receives provider configuration map and candidate keys.
+// 2. Performs exact and case-insensitive lookups for configuration options.
+// 3. Returns trimmed string value.
+//
+// KEY PARAMETERS:
+// - conf: Provider configuration key-value map.
+// - keys: Ordered list of candidate key names to search.
+// =============================================================================
 
-DATA FLOW:
-1. Receives provider configuration map and candidate keys.
-2. Performs exact and case-insensitive lookups for configuration options.
-3. Returns trimmed string value.
-
-KEY PARAMETERS:
-- conf: Provider configuration key-value map.
-- keys: Ordered list of candidate key names to search.
-*/
-
-import "strings"
+import (
+	"strings"
+)
 
 // -----------------------------------------------------------------------------
 

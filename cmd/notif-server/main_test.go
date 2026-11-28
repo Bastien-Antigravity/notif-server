@@ -3,7 +3,7 @@ package main
 // =============================================================================
 // ESSENTIAL PROCESS:
 // Unit tests for notif-server main entrypoint helpers, including pre-flight
-// Telegram Bot Token verification.
+// Telegram Bot Token verification and transport error token redaction.
 //
 // DATA FLOW:
 // Mock Telegram API HTTP Server -> verifyTelegramToken() -> assertions
@@ -55,4 +55,21 @@ func TestVerifyTelegramToken(t *testing.T) {
 	// 3. Empty token
 	_, _, err = verifyTelegramToken(serverOk.URL, "   ")
 	assert.Error(t, err)
+}
+
+// -----------------------------------------------------------------------------
+
+func TestVerifyTelegramTokenRedactsSecretOnConnectionError(t *testing.T) {
+	// Start and immediately close a test server to trigger a dial/transport error containing the request URL
+	closedServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := closedServer.URL
+	closedServer.Close()
+
+	secretToken := "999888777:TOP_SECRET_PREFLIGHT_BOT_TOKEN"
+	ok, _, err := verifyTelegramToken(closedURL, secretToken)
+	require.Error(t, err)
+	assert.False(t, ok)
+	assert.NotContains(t, err.Error(), secretToken, "Transport error must never leak the raw Telegram bot token")
+	assert.NotContains(t, err.Error(), "TOP_SECRET_PREFLIGHT_BOT_TOKEN")
+	assert.Contains(t, err.Error(), "/bot[REDACTED]")
 }

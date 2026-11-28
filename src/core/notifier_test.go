@@ -40,13 +40,57 @@ var (
 	testLogger    log_interfaces.Logger
 )
 
+const testStandaloneYAML = `common:
+  name: common
+  public_ip: 127.0.0.1
+local:
+  log_level: INFO
+capabilities:
+  notif_server:
+    ip: 127.0.0.1
+    port: "1026"
+    grpc_ip: 127.0.0.1
+    grpc_port: "1027"
+    rest_port: "1029"
+  log_server:
+    ip: 127.0.0.1
+    port: "9020"
+    grpc_ip: 127.0.0.1
+    grpc_port: "9021"
+  config_server:
+    ip: 127.0.0.1
+    port: "3306"
+    grpc_ip: 127.0.0.1
+    grpc_port: "3307"
+    rest_port: "3308"
+`
+
 func init() {
 	_ = os.Setenv("LOGGER_PROFILE", "minimal")
-	var err error
+	tmpFile, err := os.CreateTemp("", "notif-server-unit-*.yaml")
+	if err != nil {
+		panic(err)
+	}
+	if _, err := tmpFile.WriteString(testStandaloneYAML); err != nil {
+		panic(err)
+	}
+	_ = tmpFile.Close()
+	_ = os.Setenv("CONFIG_PATH", tmpFile.Name())
+
 	testAppConfig, testLogger, err = toolbox_bootstrap.BootstrapServiceSafe("notif-server-test")
 	if err != nil {
 		panic(err)
 	}
+}
+
+func newIsolatedTestConfig(t *testing.T) *toolbox_config.AppConfig {
+	t.Helper()
+	yamlPath := t.TempDir() + "/standalone.yaml"
+	require.NoError(t, os.WriteFile(yamlPath, []byte(testStandaloneYAML), 0600))
+	t.Setenv("CONFIG_PATH", yamlPath)
+	ac, err := toolbox_config.LoadConfig("standalone", nil)
+	require.NoError(t, err)
+	return ac
 }
 
 // -----------------------------------------------------------------------------
@@ -106,8 +150,7 @@ func (m *mockSender) GetLogLevel() string { return "INFO" }
 
 func TestNotifierMessageFlow(t *testing.T) {
 	// Initialize config for the test
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 
 	// Create Notifier instance
 	n := NewNotifier(ac, testLogger, "TestParent")
@@ -123,7 +166,7 @@ func TestNotifierMessageFlow(t *testing.T) {
 	}
 
 	// Notify message
-	err = n.Notify(msg)
+	err := n.Notify(msg)
 	assert.NoError(t, err)
 
 	// Since processing is async (worker pool), wait a bit
@@ -138,8 +181,7 @@ func TestNotifierMessageFlow(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestRawMessageConsumption(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "RawTest")
 
 	mock := &mockSender{}
@@ -156,7 +198,7 @@ func TestRawMessageConsumption(t *testing.T) {
 	rawData := handler.NotifNcapSerialize(originalMsg)
 
 	// Send raw data
-	err = n.SendRaw(rawData)
+	err := n.SendRaw(rawData)
 	assert.NoError(t, err)
 
 	// Wait for processing
@@ -169,8 +211,7 @@ func TestRawMessageConsumption(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestImplicitRouting(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "ImplicitTest")
 
 	// Setup implicit routing: CRITICAL -> implicitTag
@@ -188,7 +229,7 @@ func TestImplicitRouting(t *testing.T) {
 		Tags:    []string{},
 	}
 
-	err = n.Notify(msg)
+	err := n.Notify(msg)
 	assert.NoError(t, err)
 
 	time.Sleep(200 * time.Millisecond)
@@ -200,8 +241,7 @@ func TestImplicitRouting(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestWorkerPoolCapacity(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "CapacityTest")
 
 	// Create a sender that blocks to test queue fill
@@ -256,8 +296,7 @@ func (m *failingMockSender) GetLogLevel() string { return "INFO" }
 // -----------------------------------------------------------------------------
 
 func TestFallbackToTelegramOnSenderFailure(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "FallbackTest")
 	defer n.Stop()
 
@@ -274,7 +313,7 @@ func TestFallbackToTelegramOnSenderFailure(t *testing.T) {
 		Message: "Important trading signal",
 		Tags:    []string{"discord"},
 	}
-	err = n.Notify(msg)
+	err := n.Notify(msg)
 	require.NoError(t, err)
 
 	// Wait for async dispatch and fallback
@@ -290,8 +329,7 @@ func TestFallbackToTelegramOnSenderFailure(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestDefaultRoutingFallbackBanner(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "DefaultBannerTest")
 
 	teleMock := &mockSender{tag: "telegram"}
@@ -308,7 +346,7 @@ func TestDefaultRoutingFallbackBanner(t *testing.T) {
 		Tags:    []string{},
 		Level:   "",
 	}
-	err = n.Notify(msg1)
+	err := n.Notify(msg1)
 	require.NoError(t, err)
 	time.Sleep(150 * time.Millisecond)
 
@@ -395,8 +433,7 @@ func (m *collectingMockSender) getMessages() []string {
 // -----------------------------------------------------------------------------
 
 func TestGracefulSenderReplacementDrainsPending(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "DrainTest")
 	defer n.Stop()
 
@@ -442,8 +479,7 @@ func TestGracefulSenderReplacementDrainsPending(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestRegisterSenderDeduplicationNoWorkerLeak(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "DeduplicationTest")
 	defer n.Stop()
 
@@ -489,8 +525,7 @@ func TestRegisterSenderDeduplicationNoWorkerLeak(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestNotifierGracefulShutdownIdempotentAndDrains(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "ShutdownDrainTest")
 
 	sender := &collectingMockSender{tag: "drainTag"}
@@ -514,7 +549,7 @@ func TestNotifierGracefulShutdownIdempotentAndDrains(t *testing.T) {
 	})
 
 	// Attempting to send new notifications after Stop() must be rejected
-	err = n.Notify(&utils.NotifMessage{
+	err := n.Notify(&utils.NotifMessage{
 		Message: "PostShutdownMsg",
 		Tags:    []string{"drainTag"},
 	})
@@ -562,8 +597,7 @@ func findNotifierStatus(statuses []NotifierStatus, tag string) (NotifierStatus, 
 // -----------------------------------------------------------------------------
 
 func TestNotifierDynamicHealthMetricsTransitions(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "HealthMetricsTest")
 	defer n.Stop()
 
@@ -654,8 +688,7 @@ func (m *channelBlockingMockSender) GetLogLevel() string { return "INFO" }
 // -----------------------------------------------------------------------------
 
 func TestNotifierDropCountersUnderBackpressure(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "DropCounterTest")
 
 	unblock := make(chan struct{})
@@ -713,8 +746,7 @@ func TestLiveConfigHotReloadOnTheFlyAndMultipleSameTypeSenders(t *testing.T) {
 	serverSecondary := newMockHook(&hitsSecondary)
 	defer serverSecondary.Close()
 
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "LiveReloadTest")
 	defer n.Stop()
 
@@ -769,8 +801,7 @@ func TestLiveConfigHotReloadOnTheFlyAndMultipleSameTypeSenders(t *testing.T) {
 // -----------------------------------------------------------------------------
 
 func TestReloadAndRegisterAfterStopAreSafe(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "PostStopSafetyTest")
 
 	n.Stop()
@@ -823,8 +854,7 @@ func (m *ctxCheckingFallbackSender) GetLogLevel() string { return "INFO" }
 // -----------------------------------------------------------------------------
 
 func TestFallbackAfterPrimaryContextTimeout(t *testing.T) {
-	ac, err := toolbox_config.LoadConfig("standalone", nil)
-	require.NoError(t, err)
+	ac := newIsolatedTestConfig(t)
 	n := NewNotifier(ac, testLogger, "FallbackTimeoutTest")
 	n.mu.Lock()
 	n.dispatchTimeout = 40 * time.Millisecond
@@ -840,7 +870,7 @@ func TestFallbackAfterPrimaryContextTimeout(t *testing.T) {
 	n.RegisterSender(fallback)
 
 	// 3. Dispatch alert to primary sender
-	err = n.Notify(&utils.NotifMessage{
+	err := n.Notify(&utils.NotifMessage{
 		Message: "Critical alert during primary timeout",
 		Tags:    []string{"discord_slow"},
 	})
@@ -859,4 +889,62 @@ func TestFallbackAfterPrimaryContextTimeout(t *testing.T) {
 	assert.True(t, fallback.hasDeadline, "Fallback context must carry its own timeout deadline")
 	assert.Contains(t, fallback.lastMsg, "[Notification Fallback]")
 	assert.Contains(t, fallback.lastMsg, "Critical alert during primary timeout")
+}
+
+// -----------------------------------------------------------------------------
+
+func BenchmarkNotifNcapSerialize(b *testing.B) {
+	handler := NewNotifHandler("bench")
+	msg := &utils.NotifMessage{
+		Message:    "CRITICAL: High-frequency order execution latency alert",
+		Level:      "CRITICAL",
+		Attachment: "",
+		Tags:       []string{"telegram", "discord"},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = handler.NotifNcapSerialize(msg)
+	}
+}
+
+func BenchmarkDeserializeNotifMsg(b *testing.B) {
+	handler := NewNotifHandler("bench")
+	raw := handler.NotifNcapSerialize(&utils.NotifMessage{
+		Message:    "CRITICAL: High-frequency order execution latency alert",
+		Level:      "CRITICAL",
+		Attachment: "",
+		Tags:       []string{"telegram", "discord"},
+	})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = DeserializeNotifMsg(raw)
+	}
+}
+
+func BenchmarkDispatchMessage_HotPath(b *testing.B) {
+	n := &Notifier{
+		Name:           "BenchNotifier",
+		Logger:         &testNotifierLogger{},
+		TagToSenderMap: map[string]NotifSender{"telegram": &mockSender{tag: "telegram"}},
+		senderQueues:   map[string]chan *utils.NotifMessage{"telegram": make(chan *utils.NotifMessage, 1024)},
+		levelToTags:    map[string][]string{"CRITICAL": {"telegram"}},
+	}
+	msg := &utils.NotifMessage{
+		Message: "CRITICAL: High-frequency order execution latency alert",
+		Level:   "CRITICAL",
+		Tags:    []string{"telegram"},
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		// Drain channel before it fills so we benchmark steady-state routing without drops
+		if len(n.senderQueues["telegram"]) >= 512 {
+			for len(n.senderQueues["telegram"]) > 0 {
+				<-n.senderQueues["telegram"]
+			}
+		}
+		n.dispatchMessage(msg, false)
+	}
 }

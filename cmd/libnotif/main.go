@@ -1,9 +1,11 @@
 package main
 
-// -----------------------------------------------------------------------------
+// =============================================================================
 // ESSENTIAL PROCESS:
 // CGO shared library bridge exporting C ABI functions for dispatching direct,
 // multi-channel notifications to notif-server over gRPC (Port 1027).
+// Failure Policy: Fail-Fast on empty target address; evict broken gRPC channels
+// on transport failure and record thread-local C error diagnostics.
 //
 // DATA FLOW:
 // Polyglot Caller (C++, VBA, Python, Rust) -> C ABI -> NotifService.SendNotification -> notif-server
@@ -15,7 +17,7 @@ package main
 // - attachment: Optional path or URI to attached asset.
 // - tagsCSV: Comma-separated destination routing tags (e.g. "telegram,discord").
 // - timeoutSec: RPC timeout in seconds.
-// -----------------------------------------------------------------------------
+// =============================================================================
 
 /*
 #include <stdlib.h>
@@ -52,6 +54,7 @@ import (
 	"unsafe"
 
 	pb "github.com/Bastien-Antigravity/notif-server/src/schemas/protobuf"
+
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )
@@ -64,6 +67,8 @@ var (
 	clients = make(map[string]pb.NotifServiceClient)
 )
 
+// -----------------------------------------------------------------------------
+
 func setLastError(err string) {
 	if err == "" {
 		C.set_c_last_error(nil)
@@ -73,6 +78,8 @@ func setLastError(err string) {
 	defer C.free(unsafe.Pointer(cStr))
 	C.set_c_last_error(cStr)
 }
+
+// -----------------------------------------------------------------------------
 
 func getOrInitClient(targetAddr string) (pb.NotifServiceClient, error) {
 	connMu.Lock()
@@ -98,6 +105,19 @@ func getOrInitClient(targetAddr string) (pb.NotifServiceClient, error) {
 
 // -----------------------------------------------------------------------------
 
+func evictClient(targetAddr string) {
+	connMu.Lock()
+	defer connMu.Unlock()
+
+	if conn, ok := conns[targetAddr]; ok && conn != nil {
+		_ = conn.Close()
+	}
+	delete(conns, targetAddr)
+	delete(clients, targetAddr)
+}
+
+// -----------------------------------------------------------------------------
+
 //export Notif_Send
 func Notif_Send(targetAddr, level, message, attachment, tagsCSV *C.char) C.int {
 	return Notif_SendWithTimeout(targetAddr, level, message, attachment, tagsCSV, 5.0)
@@ -107,7 +127,7 @@ func Notif_Send(targetAddr, level, message, attachment, tagsCSV *C.char) C.int {
 
 //export Notif_SendWithTimeout
 func Notif_SendWithTimeout(targetAddr, level, message, attachment, tagsCSV *C.char, timeoutSec C.double) C.int {
-	target := C.GoString(targetAddr)
+	target := strings.TrimSpace(C.GoString(targetAddr))
 	if target == "" {
 		setLastError("targetAddr cannot be empty")
 		return 1
@@ -149,6 +169,7 @@ func Notif_SendWithTimeout(targetAddr, level, message, attachment, tagsCSV *C.ch
 
 	resp, err := client.SendNotification(ctx, req)
 	if err != nil {
+		evictClient(target)
 		setLastError("rpc SendNotification failed: " + err.Error())
 		return 3
 	}

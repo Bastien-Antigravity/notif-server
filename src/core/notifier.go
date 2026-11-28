@@ -1,27 +1,33 @@
 package notifier
 
-/*
-ESSENTIAL PROCESS:
-Manages the core notification dispatch logic, worker queues, and asynchronous delivery.
-Ensures that slow external APIs do not block the ingestion layer.
-
-DATA FLOW:
-1. Ingestion layers (TCP/gRPC/universal-logger/controller) push messages to NotifChan.
-2. Router resolves target platforms using explicit tags and implicit log-level mapping.
-3. Messages are dispatched into platform-specific buffered worker queues.
-4. Dedicated workers deliver messages to external sinks with a 30s timeout.
-
-KEY PARAMETERS:
-- NotifChan: Primary ingestion channel for structured notification messages.
-- senderQueues: Map of platform tags to their respective worker queues.
-- levelToTags: Mapping of log levels (e.g. CRITICAL, ERROR) to target provider tags.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Manages the core notification dispatch logic, isolated sequential per-provider
+// worker queues, staged hot-reload validation, and asynchronous delivery.
+// Failure Policy: Retry-Backoff (3 attempts with 8s HTTP timeout within 30s budget),
+// tracked Drop-Newest + WARNING on queue saturation, and sequential fallback to
+// DefaultTag on auxiliary provider failure.
+//
+// DATA FLOW:
+// 1. Ingestion layers (TCP/gRPC/controller) push messages to NotifChan.
+// 2. Router resolves target platforms using explicit tags, implicit log-level mapping,
+//    or DefaultTag fallback.
+// 3. Messages are dispatched into platform-specific buffered worker queues.
+// 4. Dedicated sequential workers deliver messages to external sinks and record wiretap
+//    and health telemetry.
+//
+// KEY PARAMETERS:
+// - NotifChan: Primary ingestion channel for structured notification messages.
+// - senderQueues: Map of provider tags to their sequential worker channels.
+// - levelToTags: Mapping of canonical log levels to target provider tags.
+// =============================================================================
 
 import (
 	"context"
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,9 +38,21 @@ import (
 	proto_msg "github.com/Bastien-Antigravity/notif-server/src/schemas/protobuf"
 
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
+	toolbox_wiretap "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/wiretap"
 	log_interfaces "github.com/Bastien-Antigravity/universal-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/universal-logger/src/utils"
 )
+
+// -----------------------------------------------------------------------------
+
+var supportedPlatformTypes = map[string]bool{
+	"TELEGRAM": true,
+	"DISCORD":  true,
+	"MATRIX":   true,
+	"GMAIL":    true,
+}
+
+// -----------------------------------------------------------------------------
 
 // senderMetrics tracks delivery health and backpressure telemetry for a single provider.
 type senderMetrics struct {
@@ -83,27 +101,28 @@ func (m *senderMetrics) snapshot() (delivered, failed, dropped uint64, consecFai
 // Notifier is the concrete implementation of the notification service.
 type Notifier struct {
 	proto_msg.UnimplementedNotifServiceServer
-	Name             string
-	appConfig        *toolbox_config.AppConfig
-	Logger           log_interfaces.Logger
-	TagToSenderMap   map[string]interfaces.INotifSender
-	DefaultSender    interfaces.INotifSender
-	DefaultTag       string
-	NotifChan        chan *utils.NotifMessage
-	senderQueues     map[string]chan *utils.NotifMessage
-	senderMetrics    map[string]*senderMetrics
-	workerDone       map[string]chan struct{}
-	currentConf      map[string]map[string]string
-	levelToTags      map[string][]string // Implicit routing map: Level -> [Tag1, Tag2]
-	mu               sync.RWMutex
-	shutdown         chan struct{}
-	stopOnce         sync.Once
-	isStopping       bool
-	droppedIngestion atomic.Uint64
-	dispatchTimeout  time.Duration
-	processWg        sync.WaitGroup
-	workersWg        sync.WaitGroup
-	OnUpdate         func()
+	Name                 string
+	appConfig            *toolbox_config.AppConfig
+	Logger               log_interfaces.Logger
+	TagToSenderMap       map[string]interfaces.NotifSender
+	DefaultSender        interfaces.NotifSender
+	DefaultTag           string
+	NotifChan            chan *utils.NotifMessage
+	senderQueues         map[string]chan *utils.NotifMessage
+	senderMetrics        map[string]*senderMetrics
+	workerDone           map[string]chan struct{}
+	currentConf          map[string]map[string]string
+	defaultBootstrapConf map[string]string
+	levelToTags          map[string][]string
+	mu                   sync.RWMutex
+	shutdown             chan struct{}
+	stopOnce             sync.Once
+	isStopping           bool
+	droppedIngestion     atomic.Uint64
+	dispatchTimeout      time.Duration
+	processWg            sync.WaitGroup
+	workersWg            sync.WaitGroup
+	OnUpdate             func()
 }
 
 // -----------------------------------------------------------------------------
@@ -115,7 +134,7 @@ func NewNotifier(appConfig *toolbox_config.AppConfig, logger log_interfaces.Logg
 		appConfig:       appConfig,
 		Logger:          logger,
 		NotifChan:       make(chan *utils.NotifMessage, 100),
-		TagToSenderMap:  make(map[string]interfaces.INotifSender),
+		TagToSenderMap:  make(map[string]interfaces.NotifSender),
 		senderQueues:    make(map[string]chan *utils.NotifMessage),
 		senderMetrics:   make(map[string]*senderMetrics),
 		workerDone:      make(map[string]chan struct{}),
@@ -128,24 +147,47 @@ func NewNotifier(appConfig *toolbox_config.AppConfig, logger log_interfaces.Logg
 	curNotifier.Logger.AddMetadata("component", "notifier")
 
 	// 1. Initial Load from LiveConfig if present
-	if liveConf := appConfig.Config.LiveConfig.Load(); liveConf != nil {
-		curNotifier.Reload(*liveConf)
+	if appConfig != nil && appConfig.Config != nil {
+		if liveConf := appConfig.Config.LiveConfig.Load(); liveConf != nil {
+			curNotifier.Reload(*liveConf)
+		}
 	}
 
 	// 2. Initialize default providers from static capabilities (e.g. standalone execution)
 	curNotifier.InitDefaultProviders()
 
 	// 3. Register for Live Updates
-	appConfig.Config.OnLiveConfUpdate(func(newConf map[string]map[string]string) {
-		curNotifier.Logger.Info("Live configuration update received. Reloading senders...")
-		curNotifier.Reload(newConf)
-		curNotifier.InitDefaultProviders()
-	})
+	if appConfig != nil && appConfig.Config != nil {
+		appConfig.Config.OnLiveConfUpdate(func(newConf map[string]map[string]string) {
+			curNotifier.Logger.Info("Live configuration update received. Reloading senders...")
+			curNotifier.Reload(newConf)
+			curNotifier.InitDefaultProviders()
+		})
+	}
 
 	curNotifier.processWg.Add(1)
 	go curNotifier.processMessage()
 
 	return curNotifier
+}
+
+// -----------------------------------------------------------------------------
+
+// SetOnUpdate safely registers a callback invoked whenever alerting configuration reloads.
+func (notifier *Notifier) SetOnUpdate(cb func()) {
+	notifier.mu.Lock()
+	notifier.OnUpdate = cb
+	notifier.mu.Unlock()
+}
+
+// -----------------------------------------------------------------------------
+
+// GetVersion returns the canonical service version from AppConfig (VERSION.txt SSoT).
+func (notifier *Notifier) GetVersion() string {
+	if notifier != nil && notifier.appConfig != nil {
+		return notifier.appConfig.GetVersion()
+	}
+	return ServerVersion
 }
 
 // -----------------------------------------------------------------------------
@@ -156,7 +198,7 @@ func (notifier *Notifier) InitDefaultProviders() {
 	notifier.mu.Lock()
 	defer notifier.mu.Unlock()
 
-	if notifier.isStopping {
+	if notifier.isStopping || notifier.appConfig == nil {
 		return
 	}
 
@@ -165,7 +207,6 @@ func (notifier *Notifier) InitDefaultProviders() {
 	}
 
 	var token, chatID, url string
-
 	var notifCap struct {
 		Token  string `json:"token"`
 		ChatID string `json:"chat_id"`
@@ -183,7 +224,7 @@ func (notifier *Notifier) InitDefaultProviders() {
 	}
 
 	if token == "" || chatID == "" {
-		notifier.Logger.Error("Missing required Telegram credentials (token/chat_id) in capabilities.notif_server")
+		notifier.Logger.Debug("No static Telegram credentials (token/chat_id) in capabilities.notif_server; skipping default provider bootstrap")
 		return
 	}
 
@@ -204,14 +245,15 @@ func (notifier *Notifier) InitDefaultProviders() {
 	if tele, ok := notifier.TagToSenderMap["telegram"]; ok {
 		notifier.DefaultSender = tele
 		notifier.DefaultTag = "telegram"
+		notifier.defaultBootstrapConf = cloneSectionMap(conf)
+		if _, exists := notifier.currentConf["telegram"]; !exists {
+			notifier.currentConf["telegram"] = cloneSectionMap(conf)
+		}
+		for _, lvl := range []string{"CRITICAL", "ERROR", "WARNING"} {
+			notifier.addLevelTagLocked(lvl, "telegram")
+		}
+		notifier.Logger.Info("Default main Telegram notification provider mounted from static capabilities (routing: CRITICAL,ERROR,WARNING)")
 	}
-
-	// Register default implicit routing levels for telegram
-	for _, lvl := range []string{"CRITICAL", "ERROR", "WARNING"} {
-		notifier.addLevelTagLocked(lvl, "telegram")
-	}
-
-	notifier.Logger.Info("Default main Telegram notification provider mounted from static capabilities (routing: CRITICAL,ERROR,WARNING)")
 }
 
 // -----------------------------------------------------------------------------
@@ -230,83 +272,279 @@ func (notifier *Notifier) addLevelTagLocked(level, tag string) {
 // Reload compares the new configuration with the current state and hot-swaps
 // senders that have changed or were added/removed.
 func (notifier *Notifier) Reload(newConf map[string]map[string]string) {
+	_ = notifier.ReloadWithError(newConf, false)
+}
+
+// -----------------------------------------------------------------------------
+
+// ReloadWithError performs staged validation and construction of changed senders
+// before replacing existing working providers. When strict is true (control-plane
+// updates), validation or decryption failures abort the reload and return an error
+// while keeping all previously running senders intact.
+func (notifier *Notifier) ReloadWithError(newConf map[string]map[string]string, strict bool) error {
 	notifier.mu.Lock()
-	defer notifier.mu.Unlock()
+	var onUpdate func()
+	defer func() {
+		notifier.mu.Unlock()
+		if onUpdate != nil {
+			go onUpdate()
+		}
+	}()
 
 	if notifier.isStopping {
-		return
+		return errors.New("notifier is shutting down")
 	}
 
-	supportedTypes := map[string]bool{
-		"TELEGRAM": true,
-		"DISCORD":  true,
-		"MATRIX":   true,
-		"GMAIL":    true,
+	err := notifier.applyReloadLocked(newConf, strict)
+	if err == nil {
+		onUpdate = notifier.OnUpdate
 	}
+	return err
+}
 
-	activeTags := make(map[string]bool)
-	newLevelToTags := make(map[string][]string)
+// -----------------------------------------------------------------------------
 
-	// 1. Identify and Start/Update Notifiers from Config
-	for sectionName, sectionConf := range newConf {
-		platType, ok := sectionConf["TYPE"]
-		if !ok {
-			platType, ok = sectionConf["type"]
+type stagedProvider struct {
+	platType string
+	changed  bool
+	existed  bool
+	sender   interfaces.NotifSender
+}
+
+func resolvePlatformType(sectionName string, sectionConf map[string]string) (string, bool) {
+	platType, ok := sectionConf["TYPE"]
+	if !ok || strings.TrimSpace(platType) == "" {
+		platType, ok = sectionConf["type"]
+	}
+	if !ok || strings.TrimSpace(platType) == "" {
+		upperName := strings.ToUpper(strings.TrimSpace(sectionName))
+		if supportedPlatformTypes[upperName] {
+			return upperName, true
 		}
-		if !ok {
-			// Fallback: If no TYPE but name matches a platform, treat as that type
-			if supportedTypes[strings.ToUpper(sectionName)] {
-				platType = strings.ToUpper(sectionName)
-			} else {
-				continue
+		return "", false
+	}
+	platType = strings.ToUpper(strings.TrimSpace(platType))
+	return platType, supportedPlatformTypes[platType]
+}
+
+func (notifier *Notifier) validateSectionLocked(platType, tag string, conf map[string]string) error {
+	if !supportedPlatformTypes[platType] {
+		return fmt.Errorf("unsupported notification platform %q for provider %q", platType, tag)
+	}
+	var decrypt func(string) (string, error)
+	if notifier.appConfig != nil {
+		decrypt = notifier.appConfig.DecryptSecret
+	}
+
+	checkURL := func(raw string) error {
+		val := strings.TrimSpace(raw)
+		if val == "" {
+			return nil
+		}
+		if decrypt != nil {
+			dec, err := decrypt(val)
+			if err != nil {
+				return fmt.Errorf("failed to decrypt URL for %s (%s): %w", platType, tag, err)
+			}
+			val = strings.TrimSpace(dec)
+		}
+		if !strings.HasPrefix(val, "http://") && !strings.HasPrefix(val, "https://") {
+			return fmt.Errorf("%s provider %q configuration invalid: 'URL' must start with 'http://' or 'https://'", platType, tag)
+		}
+		return nil
+	}
+
+	switch platType {
+	case "TELEGRAM", "DISCORD", "MATRIX":
+		for k, v := range conf {
+			if strings.EqualFold(k, "URL") {
+				if err := checkURL(v); err != nil {
+					return err
+				}
 			}
 		}
+	case "GMAIL":
+		for k, v := range conf {
+			trimmed := strings.TrimSpace(v)
+			if trimmed == "" {
+				continue
+			}
+			switch strings.ToUpper(k) {
+			case "FROM", "NOTIF_GMAIL_FROM", "GMAIL_FROM":
+				if !strings.Contains(trimmed, "@") {
+					return fmt.Errorf("GMAIL provider %q configuration invalid: 'FROM' must be a valid email address", tag)
+				}
+			case "SMTP_PORT", "PORT", "NOTIF_GMAIL_SMTP_PORT":
+				p, err := strconv.Atoi(trimmed)
+				if err != nil || p <= 0 || p > 65535 {
+					return fmt.Errorf("GMAIL provider %q configuration invalid: 'SMTP_PORT' must be between 1 and 65535", tag)
+				}
+			}
+		}
+	}
+	return nil
+}
 
-		platType = strings.ToUpper(platType)
-		if !supportedTypes[platType] {
+func (notifier *Notifier) buildSenderLocked(platform, tag string, conf map[string]string) (interfaces.NotifSender, error) {
+	var decrypt func(string) (string, error)
+	if notifier.appConfig != nil {
+		decrypt = notifier.appConfig.DecryptSecret
+	}
+
+	switch platform {
+	case "TELEGRAM":
+		s, err := notifiers.NewTelegramSender(conf, tag, notifier.Logger, decrypt)
+		if s != nil {
+			return s, err
+		}
+		return nil, err
+	case "DISCORD":
+		s, err := notifiers.NewDiscordSender(conf, tag, notifier.Logger, decrypt)
+		if s != nil {
+			return s, err
+		}
+		return nil, err
+	case "MATRIX":
+		s, err := notifiers.NewMatrixSender(conf, tag, notifier.Logger, decrypt)
+		if s != nil {
+			return s, err
+		}
+		return nil, err
+	case "GMAIL":
+		s, err := notifiers.NewGmailSender(conf, tag, notifier.Logger, decrypt)
+		if s != nil {
+			return s, err
+		}
+		return nil, err
+	default:
+		return nil, fmt.Errorf("unsupported notification platform %q for provider %q", platform, tag)
+	}
+}
+
+func (notifier *Notifier) applyReloadLocked(newConf map[string]map[string]string, strict bool) error {
+	staged := make(map[string]stagedProvider, len(newConf))
+	activeTags := make(map[string]bool, len(newConf))
+
+	// Stage 1: Validate & construct any new/changed senders BEFORE stopping active workers
+	for sectionName, sectionConf := range newConf {
+		platType, ok := resolvePlatformType(sectionName, sectionConf)
+		if !ok {
+			if strict {
+				return fmt.Errorf("unsupported or missing provider TYPE for section %q", sectionName)
+			}
 			continue
 		}
 
 		activeTags[sectionName] = true
 		oldConf, existed := notifier.currentConf[sectionName]
+		_, wasActive := notifier.TagToSenderMap[sectionName]
+		changed := !existed || !reflect.DeepEqual(sectionConf, oldConf)
 
-		// Update or Start
-		if !existed || !reflect.DeepEqual(sectionConf, oldConf) {
+		if !changed {
+			staged[sectionName] = stagedProvider{
+				platType: platType,
+				changed:  false,
+				existed:  existed,
+				sender:   notifier.TagToSenderMap[sectionName],
+			}
+			continue
+		}
+
+		if err := notifier.validateSectionLocked(platType, sectionName, sectionConf); err != nil {
+			notifier.Logger.Error("Validation failed for %s (%s): %v", platType, sectionName, err)
+			if strict || wasActive {
+				return err
+			}
+			// Keep previous active sender if any when non-strict live reload supplies bad update
+			if wasActive {
+				staged[sectionName] = stagedProvider{
+					platType: platType,
+					changed:  false,
+					existed:  existed,
+					sender:   notifier.TagToSenderMap[sectionName],
+				}
+			}
+			continue
+		}
+
+		sender, err := notifier.buildSenderLocked(platType, sectionName, sectionConf)
+		if err != nil {
+			notifier.Logger.Error("Failed to initialize %s (%s): %v", platType, sectionName, err)
+			if strict || wasActive {
+				return err
+			}
+			continue
+		}
+
+		// If an already-active provider was reconfigured in strict mode and became nil (incomplete),
+		// reject the mutation so the working sender is not destroyed.
+		if strict && wasActive && isNilSender(sender) {
+			return fmt.Errorf("reconfiguration of active provider %q (%s) produced an incomplete sender", sectionName, platType)
+		}
+
+		staged[sectionName] = stagedProvider{
+			platType: platType,
+			changed:  true,
+			existed:  existed,
+			sender:   sender,
+		}
+	}
+
+	// Stage 2: Commit staged changes — stop replaced/removed workers and start new ones
+	newLevelToTags := make(map[string][]string)
+
+	for sectionName, sp := range staged {
+		sectionConf := newConf[sectionName]
+		if sp.changed {
 			var prevDone chan struct{}
-			if existed {
+			if sp.existed {
 				notifier.Logger.Info("Updating configuration for notifier: %s", sectionName)
 				prevDone = notifier.stopSenderLocked(sectionName)
 			} else {
-				notifier.Logger.Info("Initializing new notifier: %s (Type: %s)", sectionName, platType)
+				notifier.Logger.Info("Initializing new notifier: %s (Type: %s)", sectionName, sp.platType)
 			}
-			notifier.startSenderLocked(platType, sectionName, sectionConf, prevDone)
+			if !isNilSender(sp.sender) {
+				notifier.mountSenderLocked(sectionName, sp.sender, prevDone)
+			}
 		}
 
-		// Update Level Routing Map
-		if logLevels, ok := sectionConf["LOGLEVEL"]; ok {
-			for _, level := range strings.Split(logLevels, ",") {
-				level = strings.TrimSpace(strings.ToUpper(level))
-				if level != "" {
-					newLevelToTags[level] = append(newLevelToTags[level], sectionName)
+		// Only register level routing for sections with an active mounted sender
+		if _, isMounted := notifier.TagToSenderMap[sectionName]; isMounted {
+			if logLevels, ok := sectionConf["LOGLEVEL"]; ok {
+				for _, level := range strings.Split(logLevels, ",") {
+					level = strings.TrimSpace(strings.ToUpper(level))
+					if level != "" {
+						newLevelToTags[level] = append(newLevelToTags[level], sectionName)
+					}
 				}
 			}
 		}
 	}
 
-	// 2. Stop Notifiers that were in currentConf but removed from newConf
+	// Stop Notifiers that were in currentConf but removed from newConf
 	for existingTag := range notifier.currentConf {
 		if !activeTags[existingTag] {
+			// If this was a non-strict live reload from config-server and default telegram
+			// was mounted from static capabilities, preserve it below in Stage 3.
+			if !strict && existingTag == "telegram" && notifier.defaultBootstrapConf != nil {
+				continue
+			}
 			notifier.Logger.Info("Removing notifier: %s", existingTag)
 			notifier.stopSenderLocked(existingTag)
 		}
 	}
 
-	// 3. Preserve default telegram provider if it's active and not overridden in newConf
-	if _, hasTelegram := activeTags["telegram"]; !hasTelegram {
+	nextConf := cloneConfig(newConf)
+
+	// Stage 3: Preserve default telegram provider if it's active and not overridden in newConf
+	if _, hasTelegram := activeTags["telegram"]; !hasTelegram && !strict {
 		if tele, isDefaultMounted := notifier.TagToSenderMap["telegram"]; isDefaultMounted {
 			if notifier.DefaultSender == nil {
 				notifier.DefaultSender = tele
 				notifier.DefaultTag = "telegram"
+			}
+			if notifier.defaultBootstrapConf != nil {
+				nextConf["telegram"] = cloneSectionMap(notifier.defaultBootstrapConf)
 			}
 			for _, lvl := range []string{"CRITICAL", "ERROR", "WARNING"} {
 				newLevelToTags[lvl] = append(newLevelToTags[lvl], "telegram")
@@ -314,12 +552,10 @@ func (notifier *Notifier) Reload(newConf map[string]map[string]string) {
 		}
 	}
 
-	notifier.currentConf = cloneConfig(newConf)
+	notifier.currentConf = nextConf
 	notifier.levelToTags = newLevelToTags
 	notifier.Logger.Info("Notifier routing map updated: %v", notifier.levelToTags)
-	if notifier.OnUpdate != nil {
-		go notifier.OnUpdate()
-	}
+	return nil
 }
 
 // -----------------------------------------------------------------------------
@@ -443,7 +679,7 @@ func (notifier *Notifier) stopSenderLocked(tag string) chan struct{} {
 
 // -----------------------------------------------------------------------------
 
-func isNilSender(sender interfaces.INotifSender) bool {
+func isNilSender(sender interfaces.NotifSender) bool {
 	if sender == nil {
 		return true
 	}
@@ -453,51 +689,10 @@ func isNilSender(sender interfaces.INotifSender) bool {
 
 // -----------------------------------------------------------------------------
 
-func (notifier *Notifier) startSenderLocked(platform, tag string, conf map[string]string, prevDone chan struct{}) {
-	var sender interfaces.INotifSender
-	var err error
-
-	decrypt := notifier.appConfig.DecryptSecret
-
-	switch platform {
-	case "TELEGRAM":
-		s, e := notifiers.NewTelegramSender(conf, tag, notifier.Logger, decrypt)
-		if s != nil {
-			sender = s
-		}
-		err = e
-	case "DISCORD":
-		s, e := notifiers.NewDiscordSender(conf, tag, notifier.Logger, decrypt)
-		if s != nil {
-			sender = s
-		}
-		err = e
-	case "MATRIX":
-		s, e := notifiers.NewMatrixSender(conf, tag, notifier.Logger, decrypt)
-		if s != nil {
-			sender = s
-		}
-		err = e
-	case "GMAIL":
-		s, e := notifiers.NewGmailSender(conf, tag, notifier.Logger, decrypt)
-		if s != nil {
-			sender = s
-		}
-		err = e
-	default:
-		notifier.Logger.Error("Unsupported notification platform '%s' for provider '%s'", platform, tag)
-		return
-	}
-
-	if err != nil {
-		notifier.Logger.Error("Failed to initialize %s (%s): %v", platform, tag, err)
-		return
-	}
-	// If sender == nil and err == nil, provider is unconfigured (configuration is optional)
+func (notifier *Notifier) mountSenderLocked(tag string, sender interfaces.NotifSender, prevDone chan struct{}) {
 	if isNilSender(sender) {
 		return
 	}
-
 	if prevDone == nil {
 		if _, exists := notifier.senderQueues[tag]; exists {
 			prevDone = notifier.stopSenderLocked(tag)
@@ -518,7 +713,21 @@ func (notifier *Notifier) startSenderLocked(platform, tag string, conf map[strin
 
 // -----------------------------------------------------------------------------
 
-func (notifier *Notifier) startSenderWorkerLocked(tag string, sender interfaces.INotifSender, prevDone chan struct{}) {
+func (notifier *Notifier) startSenderLocked(platform, tag string, conf map[string]string, prevDone chan struct{}) {
+	sender, err := notifier.buildSenderLocked(platform, tag, conf)
+	if err != nil {
+		notifier.Logger.Error("Failed to initialize %s (%s): %v", platform, tag, err)
+		return
+	}
+	if isNilSender(sender) {
+		return
+	}
+	notifier.mountSenderLocked(tag, sender, prevDone)
+}
+
+// -----------------------------------------------------------------------------
+
+func (notifier *Notifier) startSenderWorkerLocked(tag string, sender interfaces.NotifSender, prevDone chan struct{}) {
 	if isNilSender(sender) {
 		return
 	}
@@ -564,7 +773,7 @@ func (notifier *Notifier) Notify(msg *utils.NotifMessage) error {
 		return nil
 	default:
 		notifier.droppedIngestion.Add(1)
-		return context.DeadlineExceeded // Buffer full
+		return context.DeadlineExceeded
 	}
 }
 
@@ -582,7 +791,7 @@ func (notifier *Notifier) SendRaw(data []byte) error {
 
 // -----------------------------------------------------------------------------
 
-// SendNotification implements proto_msg.NotifServiceServer (gRPC)
+// SendNotification implements proto_msg.NotifServiceServer (gRPC).
 func (notifier *Notifier) SendNotification(ctx context.Context, req *proto_msg.NotifRequest) (*proto_msg.NotifResponse, error) {
 	notifier.mu.RLock()
 	defer notifier.mu.RUnlock()
@@ -596,6 +805,23 @@ func (notifier *Notifier) SendNotification(ctx context.Context, req *proto_msg.N
 		Tags:       req.Tags,
 		Attachment: req.Attachment,
 		Level:      req.Level,
+	}
+
+	if toolbox_wiretap.IsEnabled() {
+		toolbox_wiretap.RecordEvent(
+			"grpc-peer",
+			"notif_server",
+			"GRPC",
+			"Protobuf/NotifService",
+			"SendNotification",
+			"rpc",
+			"inbound",
+			req.Level,
+			len(req.Message),
+			0,
+			false,
+			false,
+		)
 	}
 
 	select {
@@ -646,7 +872,7 @@ func (notifier *Notifier) Stop() {
 // -----------------------------------------------------------------------------
 
 // RegisterSender registers a custom or programmatic notification sender with its dedicated worker.
-func (notifier *Notifier) RegisterSender(sender interfaces.INotifSender) {
+func (notifier *Notifier) RegisterSender(sender interfaces.NotifSender) {
 	if isNilSender(sender) {
 		notifier.Logger.Error("RegisterSender called with nil sender")
 		return
@@ -689,7 +915,7 @@ func (notifier *Notifier) RegisterSender(sender interfaces.INotifSender) {
 
 // -----------------------------------------------------------------------------
 
-func (notifier *Notifier) startSenderWorker(tag string, sender interfaces.INotifSender, queue chan *utils.NotifMessage, metrics *senderMetrics) {
+func (notifier *Notifier) startSenderWorker(tag string, sender interfaces.NotifSender, queue chan *utils.NotifMessage, metrics *senderMetrics) {
 	if isNilSender(sender) {
 		return
 	}
@@ -702,42 +928,109 @@ func (notifier *Notifier) startSenderWorker(tag string, sender interfaces.INotif
 	if timeout <= 0 {
 		timeout = 30 * time.Second
 	}
+
 	for msg := range queue {
-		// Each dispatch has a 30s timeout to prevent hanging the worker
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		if err := sender.SendMessage(ctx, msg.Message, msg.Attachment, notifier.Name); err != nil {
+		isFallbackMsg := msg.Level == "FALLBACK"
+		attemptTimeout := timeout
+		sourceName := notifier.Name
+		if isFallbackMsg {
+			// Fresh 20s fallback budget so an expired primary context never starves fallback delivery
+			attemptTimeout = 20 * time.Second
+			sourceName = "fallback"
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
+		err := sender.SendMessage(ctx, msg.Message, msg.Attachment, sourceName)
+		cancel()
+
+		if err != nil {
 			if metrics != nil {
 				metrics.recordFailure(err)
 			}
-			notifier.Logger.Error("[%s] Dispatch failed: %v", tag, err)
-			// If an auxiliary provider fails, notify the default main provider as fallback
-			notifier.mu.RLock()
-			defaultSender := notifier.DefaultSender
-			defaultTag := notifier.DefaultTag
-			defaultMetrics := notifier.senderMetrics[defaultTag]
-			notifier.mu.RUnlock()
-
-			if defaultSender != nil && tag != defaultTag && msg.Level != "FALLBACK" {
-				fallbackText := fmt.Sprintf("⚠️ [Notification Fallback] Provider '%s' failed to deliver alert: %v\nOriginal message: %s", tag, err, msg.Message)
-				fbCtx, fbCancel := context.WithTimeout(context.Background(), 20*time.Second)
-				fbErr := defaultSender.SendMessage(fbCtx, fallbackText, msg.Attachment, "fallback")
-				fbCancel()
-				if fbErr != nil {
-					if defaultMetrics != nil {
-						defaultMetrics.recordFailure(fbErr)
-					}
-					notifier.Logger.Error("[%s] Fallback alert delivery to %s failed: %v", tag, defaultTag, fbErr)
-				} else {
-					if defaultMetrics != nil {
-						defaultMetrics.recordSuccess()
-					}
-					notifier.Logger.Info("Dispatched fallback alert to %s for failed provider '%s'", defaultTag, tag)
-				}
+			if isFallbackMsg {
+				notifier.Logger.Error("[%s] Fallback alert delivery failed: %v", tag, err)
+				continue
 			}
-		} else if metrics != nil {
-			metrics.recordSuccess()
+			notifier.Logger.Error("[%s] Dispatch failed: %v", tag, err)
+			notifier.enqueueFallbackAlert(tag, msg, err)
+		} else {
+			if metrics != nil {
+				metrics.recordSuccess()
+			}
+			if toolbox_wiretap.IsEnabled() {
+				toolbox_wiretap.RecordEvent(
+					"notif_server",
+					tag,
+					"HTTP",
+					"ProviderDispatch",
+					"SendMessage",
+					"external",
+					"outbound",
+					msg.Level,
+					len(msg.Message),
+					0,
+					false,
+					true,
+				)
+			}
 		}
-		cancel()
+	}
+}
+
+// -----------------------------------------------------------------------------
+
+// enqueueFallbackAlert routes a failed auxiliary provider alert through the default provider's
+// sequential worker queue so single-worker ordering and rate limits are strictly preserved.
+func (notifier *Notifier) enqueueFallbackAlert(failedTag string, origMsg *utils.NotifMessage, cause error) {
+	notifier.mu.RLock()
+	defaultSender := notifier.DefaultSender
+	defaultTag := notifier.DefaultTag
+	defaultQueue := notifier.senderQueues[defaultTag]
+	defaultMetrics := notifier.senderMetrics[defaultTag]
+	stopping := notifier.isStopping
+	notifier.mu.RUnlock()
+
+	if defaultSender == nil || failedTag == defaultTag || origMsg.Level == "FALLBACK" {
+		return
+	}
+
+	fallbackText := fmt.Sprintf("⚠️ [Notification Fallback] Provider '%s' failed to deliver alert: %v\nOriginal message: %s", failedTag, cause, origMsg.Message)
+	fbMsg := &utils.NotifMessage{
+		Message:    fallbackText,
+		Attachment: origMsg.Attachment,
+		Level:      "FALLBACK",
+		Tags:       []string{defaultTag},
+	}
+
+	// Route through defaultTag's sequential worker queue when available
+	if defaultQueue != nil && !stopping {
+		select {
+		case defaultQueue <- fbMsg:
+			notifier.Logger.Info("Queued fallback alert to %s for failed provider '%s'", defaultTag, failedTag)
+			return
+		default:
+			if defaultMetrics != nil {
+				defaultMetrics.recordDrop()
+			}
+			notifier.Logger.Warning("[%s] Default fallback queue (%s) full! Dropping fallback alert.", failedTag, defaultTag)
+			return
+		}
+	}
+
+	// If shutting down and defaultQueue is already closed, dispatch with a fresh 20s context
+	fbCtx, fbCancel := context.WithTimeout(context.Background(), 20*time.Second)
+	fbErr := defaultSender.SendMessage(fbCtx, fallbackText, origMsg.Attachment, "fallback")
+	fbCancel()
+	if fbErr != nil {
+		if defaultMetrics != nil {
+			defaultMetrics.recordFailure(fbErr)
+		}
+		notifier.Logger.Error("[%s] Fallback alert delivery to %s failed: %v", failedTag, defaultTag, fbErr)
+	} else {
+		if defaultMetrics != nil {
+			defaultMetrics.recordSuccess()
+		}
+		notifier.Logger.Info("Dispatched fallback alert to %s for failed provider '%s'", defaultTag, failedTag)
 	}
 }
 
@@ -749,7 +1042,7 @@ func (notifier *Notifier) processMessage() {
 		select {
 		case recvNotifMessage := <-notifier.NotifChan:
 			if recvNotifMessage != nil {
-				notifier.dispatchMessage(recvNotifMessage)
+				notifier.dispatchMessage(recvNotifMessage, false)
 			}
 		case <-notifier.shutdown:
 			// Drain remaining messages in NotifChan into per-platform queues before exiting
@@ -757,7 +1050,7 @@ func (notifier *Notifier) processMessage() {
 				select {
 				case recvNotifMessage := <-notifier.NotifChan:
 					if recvNotifMessage != nil {
-						notifier.dispatchMessage(recvNotifMessage)
+						notifier.dispatchMessage(recvNotifMessage, true)
 					}
 				default:
 					return
@@ -769,34 +1062,57 @@ func (notifier *Notifier) processMessage() {
 
 // -----------------------------------------------------------------------------
 
-func (notifier *Notifier) dispatchMessage(recvNotifMessage *utils.NotifMessage) {
+func addUniqueTag(tags []string, candidate string) []string {
+	for _, existing := range tags {
+		if existing == candidate {
+			return tags
+		}
+	}
+	return append(tags, candidate)
+}
+
+func hasBracketTagPrefix(msg, tag string) bool {
+	n := len(tag)
+	return len(msg) >= n+2 && msg[0] == '[' && msg[n+1] == ']' && msg[1:1+n] == tag
+}
+
+func (notifier *Notifier) dispatchMessage(recvNotifMessage *utils.NotifMessage, draining bool) {
 	// Recursion prevention: Never process internal drop/failure logs as alerts [NS-1]
 	if strings.Contains(recvNotifMessage.Message, "Notification dropped:") || strings.Contains(recvNotifMessage.Message, "No worker queue found") {
 		return
 	}
 
-	msgCopy := *recvNotifMessage
+	msgToSend := recvNotifMessage
 
 	notifier.mu.RLock()
 	defer notifier.mu.RUnlock()
 
-	targetTags := make(map[string]bool)
+	debugEnabled := notifier.Logger != nil && notifier.Logger.GetLevel() == log_interfaces.LevelDebug
+
+	// Stack-allocated small slice avoids heap map allocation on every routed notification
+	var tagBuf [8]string
+	targetTags := tagBuf[:0]
 
 	// 1. Explicit tags (only include tags that have active senders)
-	for _, tag := range msgCopy.Tags {
+	for _, tag := range msgToSend.Tags {
 		if _, ok := notifier.TagToSenderMap[tag]; ok {
-			targetTags[tag] = true
+			targetTags = addUniqueTag(targetTags, tag)
 		}
 	}
 
 	// 2. Implicit tags from Level (only include tags that have active senders)
-	if msgCopy.Level != "" {
-		levelKey := strings.ToUpper(msgCopy.Level)
-		if tags, ok := notifier.levelToTags[levelKey]; ok {
-			notifier.Logger.Debug("Level-based implicit routing: %s -> %v", levelKey, tags)
+	if msgToSend.Level != "" {
+		tags, ok := notifier.levelToTags[msgToSend.Level]
+		if !ok {
+			tags, ok = notifier.levelToTags[strings.ToUpper(msgToSend.Level)]
+		}
+		if ok {
+			if debugEnabled {
+				notifier.Logger.Debug("Level-based implicit routing: %s -> %v", msgToSend.Level, tags)
+			}
 			for _, tag := range tags {
 				if _, ok := notifier.TagToSenderMap[tag]; ok {
-					targetTags[tag] = true
+					targetTags = addUniqueTag(targetTags, tag)
 				}
 			}
 		}
@@ -807,43 +1123,60 @@ func (notifier *Notifier) dispatchMessage(recvNotifMessage *utils.NotifMessage) 
 	// route solely to the default main provider and visually mark the fallback directly in the message.
 	if len(targetTags) == 0 {
 		if notifier.DefaultTag != "" {
-			notifier.Logger.Info("No specific provider match for message (level: '%s', tags: %v); routing to default provider '%s'", msgCopy.Level, msgCopy.Tags, notifier.DefaultTag)
-			targetTags[notifier.DefaultTag] = true
+			notifier.Logger.Info("No specific provider match for message (level: '%s', tags: %v); routing to default provider '%s'", msgToSend.Level, msgToSend.Tags, notifier.DefaultTag)
+			targetTags = append(targetTags, notifier.DefaultTag)
 
-			// Prepend visual indicator in the message so it is clearly visible in the notification
 			reason := "Untagged Alert"
-			if len(msgCopy.Tags) > 0 {
-				reason = fmt.Sprintf("Unmapped Tags: %v", msgCopy.Tags)
-			} else if msgCopy.Level != "" {
-				reason = fmt.Sprintf("Unmapped Level: %s", msgCopy.Level)
+			if len(msgToSend.Tags) > 0 {
+				reason = fmt.Sprintf("Unmapped Tags: %v", msgToSend.Tags)
+			} else if msgToSend.Level != "" {
+				reason = fmt.Sprintf("Unmapped Level: %s", msgToSend.Level)
 			}
-			if !strings.HasPrefix(msgCopy.Message, "⚠️ [Default Fallback") {
+			if !strings.HasPrefix(msgToSend.Message, "⚠️ [Default Fallback") {
+				msgCopy := *msgToSend
 				msgCopy.Message = fmt.Sprintf("⚠️ [Default Fallback - %s]\n%s", reason, msgCopy.Message)
+				msgToSend = &msgCopy
 			}
 		} else {
-			notifier.Logger.Warning("Notification dropped: no active default sender configured to receive alert: %s", msgCopy.Message)
+			notifier.Logger.Warning("Notification dropped: no active default sender configured to receive alert: %s", msgToSend.Message)
 		}
 	}
 
 	// Loop prevention: Never route a provider's own dispatch failure log back to that provider
-	for tag := range targetTags {
-		if strings.HasPrefix(msgCopy.Message, "["+tag+"]") {
-			delete(targetTags, tag)
+	filteredTags := targetTags[:0]
+	for _, tag := range targetTags {
+		if !hasBracketTagPrefix(msgToSend.Message, tag) {
+			filteredTags = append(filteredTags, tag)
 		}
 	}
+	targetTags = filteredTags
 
-	notifier.Logger.Debug("Processing message with final tags: %v", targetTags)
+	if debugEnabled {
+		notifier.Logger.Debug("Processing message with final tags: %s", strings.Join(targetTags, ","))
+	}
 
 	// 4. Dispatch to per-platform worker queues
-	for tag := range targetTags {
+	for _, tag := range targetTags {
 		if queue, ok := notifier.senderQueues[tag]; ok {
-			select {
-			case queue <- &msgCopy:
-			default:
-				if m, ok := notifier.senderMetrics[tag]; ok {
-					m.recordDrop()
+			if draining {
+				// During controlled shutdown drain, allow up to 2s for worker to free a slot before shedding
+				select {
+				case queue <- msgToSend:
+				case <-time.After(2 * time.Second):
+					if m, ok := notifier.senderMetrics[tag]; ok {
+						m.recordDrop()
+					}
+					notifier.Logger.Warning("[%s] Worker queue saturated during shutdown drain! Dropping notification.", tag)
 				}
-				notifier.Logger.Warning("[%s] Worker queue full! Dropping notification to prevent OOM.", tag)
+			} else {
+				select {
+				case queue <- msgToSend:
+				default:
+					if m, ok := notifier.senderMetrics[tag]; ok {
+						m.recordDrop()
+					}
+					notifier.Logger.Warning("[%s] Worker queue full! Dropping notification to prevent OOM.", tag)
+				}
 			}
 		} else {
 			notifier.Logger.Warning("No worker queue found for tag: %s", tag)
@@ -854,7 +1187,7 @@ func (notifier *Notifier) dispatchMessage(recvNotifMessage *utils.NotifMessage) 
 // -----------------------------------------------------------------------------
 
 // GetDefaultSender returns the primary/default notification sender.
-func (notifier *Notifier) GetDefaultSender() interfaces.INotifSender {
+func (notifier *Notifier) GetDefaultSender() interfaces.NotifSender {
 	notifier.mu.RLock()
 	defer notifier.mu.RUnlock()
 	return notifier.DefaultSender

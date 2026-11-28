@@ -1,17 +1,22 @@
 package notifier
 
-/*
-ESSENTIAL PROCESS:
-Test logger fixture implementing log_interfaces.Logger for core unit tests.
-Isolated to test builds (_test.go).
-
-DATA FLOW:
-Mock logger used in controller and notifier unit tests to avoid nil logger panics.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Test logger fixture implementing log_interfaces.Logger for core unit tests.
+// Isolated to test builds (_test.go).
+//
+// DATA FLOW:
+// Mock logger used in controller and notifier unit tests to avoid nil logger panics.
+//
+// KEY PARAMETERS:
+// - testNotifierLogger: Zero-overhead no-op Logger implementation at INFO threshold.
+// =============================================================================
 
 import (
 	log_interfaces "github.com/Bastien-Antigravity/universal-logger/src/interfaces"
 )
+
+// -----------------------------------------------------------------------------
 
 type testNotifierLogger struct{}
 
@@ -32,7 +37,7 @@ func (t *testNotifierLogger) Log(log_interfaces.Level, string, ...any)          
 func (t *testNotifierLogger) LogWithCaller(log_interfaces.Level, string, string, string, string, string) {
 }
 func (t *testNotifierLogger) SetLevel(log_interfaces.Level)  {}
-func (t *testNotifierLogger) GetLevel() log_interfaces.Level { return 0 }
+func (t *testNotifierLogger) GetLevel() log_interfaces.Level { return log_interfaces.LevelInfo }
 func (t *testNotifierLogger) SetCallerSkip(int)              {}
 func (t *testNotifierLogger) SetMetadata(map[string]string)  {}
 func (t *testNotifierLogger) AddMetadata(string, string)     {}

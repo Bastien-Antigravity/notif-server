@@ -1,7 +1,9 @@
-// =============================================================================
+// =============================================================================================
 // ESSENTIAL PROCESS:
 // Standalone Rust wrapper crate for notif-server, providing safe abstractions
 // and FFI bindings to the libnotif CGO shared library.
+// Failure Policy: Fail-Fast on empty target_addr or missing shared library; propagate
+// thread-local C ABI error strings as Result::Err.
 //
 // DATA FLOW:
 // Rust Application -> NotificationClient -> libnotif FFI -> gRPC Port 1027 -> notif-server
@@ -9,7 +11,7 @@
 // KEY PARAMETERS:
 // - target_addr: Target gRPC address (host:port) of notif-server.
 // - lib_path: Path to the compiled libnotif dynamic library.
-// =============================================================================
+// =============================================================================================
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -17,10 +19,14 @@ use std::os::raw::{c_char, c_double, c_int};
 use std::sync::{Arc, Mutex};
 use libloading::{Library, Symbol};
 
+// ---------------------------------------------------------------------------------------------
+
 static LIB_CACHE: Mutex<Option<HashMap<String, Arc<Library>>>> = Mutex::new(None);
 
+// ---------------------------------------------------------------------------------------------
+
 fn get_or_load_lib(path: &str) -> Result<Arc<Library>, Box<dyn std::error::Error>> {
-    let mut cache = LIB_CACHE.lock().map_err(|e| e.to_string())?;
+    let mut cache = LIB_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let map = cache.get_or_insert_with(HashMap::new);
     if let Some(lib) = map.get(path) {
         return Ok(Arc::clone(lib));
@@ -30,15 +36,24 @@ fn get_or_load_lib(path: &str) -> Result<Arc<Library>, Box<dyn std::error::Error
     Ok(lib)
 }
 
+// ---------------------------------------------------------------------------------------------
+
 pub struct NotificationClient {
     lib: Arc<Library>,
     target_addr: String,
     timeout: f64,
 }
 
+// ---------------------------------------------------------------------------------------------
+
 impl NotificationClient {
     /// Connects to a target notif-server instance using the libnotif dynamic library.
     pub fn new(target_addr: &str, lib_path: Option<&str>) -> Result<Self, Box<dyn std::error::Error>> {
+        let trimmed_target = target_addr.trim();
+        if trimmed_target.is_empty() {
+            return Err("target_addr cannot be empty".into());
+        }
+
         let path = if let Some(p) = lib_path {
             p.to_string()
         } else if let Ok(p) = std::env::var("LIBNOTIF_PATH") {
@@ -54,12 +69,15 @@ impl NotificationClient {
                 "./libnotif.dylib",
                 "./libnotif.so",
             ];
-            let mut found = "../libnotif/libnotif.dylib".to_string();
+            let mut found = String::new();
             for c in candidates {
                 if std::path::Path::new(c).exists() {
                     found = c.to_string();
                     break;
                 }
+            }
+            if found.is_empty() {
+                return Err("libnotif shared library not found in candidate paths".into());
             }
             found
         };
@@ -68,25 +86,35 @@ impl NotificationClient {
 
         Ok(Self {
             lib,
-            target_addr: target_addr.to_string(),
+            target_addr: trimmed_target.to_string(),
             timeout: 5.0,
         })
     }
 
+    // -----------------------------------------------------------------------------------------
+
     /// Sets default RPC timeout in seconds.
     pub fn set_timeout(&mut self, timeout: f64) {
-        self.timeout = timeout;
+        if timeout > 0.0 {
+            self.timeout = timeout;
+        }
     }
+
+    // -----------------------------------------------------------------------------------------
 
     /// Dispatches an untyped notification message with optional tags.
     pub fn send(&self, message: &str, tags: &[&str]) -> Result<(), String> {
         self.send_with_attachment("", message, "", tags)
     }
 
+    // -----------------------------------------------------------------------------------------
+
     /// Dispatches a categorized alert with level and optional tags.
     pub fn send_alert(&self, level: &str, message: &str, tags: &[&str]) -> Result<(), String> {
         self.send_with_attachment(level, message, "", tags)
     }
+
+    // -----------------------------------------------------------------------------------------
 
     /// Dispatches a notification with level, message, attachment, and tags.
     pub fn send_with_attachment(
@@ -142,5 +170,25 @@ impl NotificationClient {
         }
 
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rejects_empty_target_addr() {
+        let res = NotificationClient::new("   ", Some("/nonexistent/libnotif.dylib"));
+        assert!(res.is_err());
+        assert!(res.err().unwrap().to_string().contains("target_addr cannot be empty"));
+    }
+
+    #[test]
+    fn test_fails_fast_when_library_missing() {
+        let res = NotificationClient::new("127.0.0.1:1027", Some("/nonexistent/libnotif.dylib"));
+        assert!(res.is_err());
     }
 }

@@ -1,18 +1,19 @@
 package grpc_control
 
-/*
-ESSENTIAL PROCESS:
-Provides gRPC management control service for dynamic notification provider configuration.
-
-DATA FLOW:
-1. Receives gRPC requests for listing, querying, updating, or testing notification senders.
-2. Interacts with NotifController to apply runtime changes.
-3. Returns status responses and provider summaries to clients.
-
-KEY PARAMETERS:
-- controller: NotifController instance managing active providers.
-- logger: Unified ecosystem logger.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Provides gRPC management control service for dynamic notification provider
+// configuration, secret masking, and health reporting.
+//
+// DATA FLOW:
+// 1. Receives gRPC requests for listing, querying, updating, or testing notification senders.
+// 2. Scrubs sensitive fields using deny-by-default sanitizer.IsPublicField.
+// 3. Interacts with NotifController to apply transactional runtime changes.
+//
+// KEY PARAMETERS:
+// - controller: NotifController instance managing active providers.
+// - logger: Unified ecosystem logger.
+// =============================================================================
 
 import (
 	"context"
@@ -30,6 +31,7 @@ import (
 // ControlService Implementation
 // -----------------------------------------------------------------------------
 
+// ControlServiceImpl implements NotifControlServiceServer.
 type ControlServiceImpl struct {
 	UnimplementedNotifControlServiceServer
 	Name       string
@@ -39,7 +41,7 @@ type ControlServiceImpl struct {
 
 // -----------------------------------------------------------------------------
 
-// NewControlService creates a new ControlServiceImpl instance
+// NewControlService creates a new ControlServiceImpl instance.
 func NewControlService(controller notif_core.NotifController, logger unilog_interfaces.Logger) *ControlServiceImpl {
 	return &ControlServiceImpl{
 		Name:       "GRPCControlService",
@@ -52,7 +54,7 @@ func NewControlService(controller notif_core.NotifController, logger unilog_inte
 // Notifier Management
 // -----------------------------------------------------------------------------
 
-// ListNotifiers returns the list of configured notifiers
+// ListNotifiers returns the list of configured notifiers.
 func (s *ControlServiceImpl) ListNotifiers(ctx context.Context, req *ListNotifiersRequest) (*ListNotifiersResponse, error) {
 	s.logger.Debug("%s : received ListNotifiers request", s.Name)
 
@@ -74,7 +76,9 @@ func (s *ControlServiceImpl) ListNotifiers(ctx context.Context, req *ListNotifie
 	}, nil
 }
 
-// SendTestNotification triggers a test notification through the engine
+// -----------------------------------------------------------------------------
+
+// SendTestNotification triggers a test notification through the engine.
 func (s *ControlServiceImpl) SendTestNotification(ctx context.Context, req *SendTestNotificationRequest) (*ControlResponse, error) {
 	s.logger.Info("%s : received SendTestNotification request: [%s] %s", s.Name, req.Level, req.Title)
 
@@ -95,7 +99,9 @@ func (s *ControlServiceImpl) SendTestNotification(ctx context.Context, req *Send
 	}, nil
 }
 
-// ReloadConfig triggers a manual reload of the configuration
+// -----------------------------------------------------------------------------
+
+// ReloadConfig triggers a manual reload of the configuration.
 func (s *ControlServiceImpl) ReloadConfig(ctx context.Context, req *ReloadConfigRequest) (*ControlResponse, error) {
 	s.logger.Info("%s : received ReloadConfig request", s.Name)
 
@@ -119,7 +125,7 @@ func (s *ControlServiceImpl) ReloadConfig(ctx context.Context, req *ReloadConfig
 // Status
 // -----------------------------------------------------------------------------
 
-// GetStatus returns server health and metadata
+// GetStatus returns server health and metadata.
 func (s *ControlServiceImpl) GetStatus(ctx context.Context, req *GetStatusRequest) (*GetStatusResponse, error) {
 	s.logger.Debug("%s : received GetStatus request", s.Name)
 
@@ -147,7 +153,7 @@ func (s *ControlServiceImpl) GetStatus(ctx context.Context, req *GetStatusReques
 	return &GetStatusResponse{
 		Healthy:   healthy,
 		Status:    statusText,
-		Version:   notif_core.ServerVersion, // Standard platform versioning
+		Version:   notif_core.ServerVersion,
 		Timestamp: time.Now().Unix(),
 		Details:   details,
 	}, nil
@@ -196,7 +202,9 @@ func (s *ControlServiceImpl) GetAlertingConfig(ctx context.Context, req *GetAler
 	}, nil
 }
 
-// SetAlertingConfig updates a specific setting for a notification platform
+// -----------------------------------------------------------------------------
+
+// SetAlertingConfig updates a specific setting for a notification platform.
 func (s *ControlServiceImpl) SetAlertingConfig(ctx context.Context, req *SetAlertingConfigRequest) (*ControlResponse, error) {
 	platType := req.Platform
 	if cfg := s.controller.GetAlertingConfig(); cfg != nil {
@@ -242,7 +250,9 @@ func (s *ControlServiceImpl) SetAlertingConfig(ctx context.Context, req *SetAler
 	}, nil
 }
 
-// AddProvider initializes a new notification provider
+// -----------------------------------------------------------------------------
+
+// AddProvider initializes a new notification provider.
 func (s *ControlServiceImpl) AddProvider(ctx context.Context, req *AddProviderRequest) (*ControlResponse, error) {
 	s.logger.Info("%s : received AddProvider request: [%s] %s", s.Name, req.Type, req.Tag)
 
@@ -262,7 +272,9 @@ func (s *ControlServiceImpl) AddProvider(ctx context.Context, req *AddProviderRe
 	}, nil
 }
 
-// RemoveProvider deletes a notification provider
+// -----------------------------------------------------------------------------
+
+// RemoveProvider deletes a notification provider.
 func (s *ControlServiceImpl) RemoveProvider(ctx context.Context, req *RemoveProviderRequest) (*ControlResponse, error) {
 	s.logger.Info("%s : received RemoveProvider request: %s", s.Name, req.Tag)
 
@@ -282,7 +294,9 @@ func (s *ControlServiceImpl) RemoveProvider(ctx context.Context, req *RemoveProv
 	}, nil
 }
 
-// GetSupportedTypes returns the list of available notification drivers
+// -----------------------------------------------------------------------------
+
+// GetSupportedTypes returns the list of available notification drivers.
 func (s *ControlServiceImpl) GetSupportedTypes(ctx context.Context, req *GetSupportedTypesRequest) (*GetSupportedTypesResponse, error) {
 	s.logger.Debug("%s : received GetSupportedTypes request", s.Name)
 

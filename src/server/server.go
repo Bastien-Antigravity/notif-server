@@ -1,19 +1,23 @@
 package server
 
-/*
-ESSENTIAL PROCESS:
-Initializes and manages the dual-protocol notification server (TCP & gRPC).
-Coordinates between the ingestion layer and the Notifier core.
-
-DATA FLOW:
-1. Server starts and binds to configured TCP and gRPC addresses.
-2. Accepts incoming TCP connections (Cap'n Proto) or gRPC calls (Protobuf).
-3. Routes deserialized messages to the Notifier core.
-
-KEY PARAMETERS:
-- AppConfig: Shared microservice configuration.
-- Notifier: The core dispatching engine.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Initializes and manages the dual-protocol notification server (TCP Cap'n Proto
+// & gRPC Protobuf). Coordinates listener lifecycle, active client tracking, and
+// deterministic teardown with the Notifier core.
+// Failure Policy: Fail-Fast on listener bind failure; graceful connection close
+// and WaitGroup synchronization on Stop().
+//
+// DATA FLOW:
+// 1. Server starts and binds to configured TCP and gRPC addresses from AppConfig.
+// 2. Accepts incoming SafeSocket TCP connections (Cap'n Proto) or gRPC calls.
+// 3. Tracks active client sockets and closes all connections cleanly on Stop().
+//
+// KEY PARAMETERS:
+// - AppConfig: Shared microservice configuration.
+// - Notifier: The core dispatching engine.
+// - Controller: Management control plane handler.
+// =============================================================================
 
 import (
 	"fmt"
@@ -31,6 +35,9 @@ import (
 	"github.com/Bastien-Antigravity/universal-logger/src/interfaces"
 )
 
+// -----------------------------------------------------------------------------
+
+// Server orchestrates the TCP and gRPC listeners for notif-server.
 type Server struct {
 	Logger     interfaces.Logger
 	AppConfig  *toolbox_config.AppConfig
@@ -38,7 +45,10 @@ type Server struct {
 	Controller notifier.NotifController
 	shutdown   chan struct{}
 	stopOnce   sync.Once
-	serverSock socket_interfaces.Socket // Store the listener socket
+	sockMu     sync.Mutex
+	serverSock socket_interfaces.Socket
+	clients    map[socket_interfaces.TransportConnection]struct{}
+	connWg     sync.WaitGroup
 	grpcMu     sync.Mutex
 	grpcSrv    *network.GRPCServer
 }
@@ -53,20 +63,34 @@ func NewServer(ac *toolbox_config.AppConfig, logger interfaces.Logger, notif *no
 		Notifier:   notif,
 		Controller: controller,
 		shutdown:   make(chan struct{}),
+		clients:    make(map[socket_interfaces.TransportConnection]struct{}),
 	}
 }
 
 // -----------------------------------------------------------------------------
 
-// Stop shuts down the server.
+// Stop shuts down the gRPC server, TCP listener, and all active client connections,
+// waiting for active client handlers to exit.
 func (s *Server) Stop() {
 	s.stopOnce.Do(func() {
 		close(s.shutdown)
+
 		s.grpcMu.Lock()
 		if s.grpcSrv != nil {
 			s.grpcSrv.Stop()
 		}
 		s.grpcMu.Unlock()
+
+		s.sockMu.Lock()
+		if s.serverSock != nil {
+			_ = s.serverSock.Close()
+		}
+		for conn := range s.clients {
+			_ = conn.Close()
+		}
+		s.sockMu.Unlock()
+
+		s.connWg.Wait()
 	})
 }
 
@@ -81,18 +105,19 @@ func (s *Server) Start() error {
 		return fmt.Errorf("failed to resolve bind address: %w", err)
 	}
 
-	// 2. Prepare and start gRPC Server if configured (safely guarded before background run)
+	// 2. Prepare and start gRPC Server if configured
 	if grpcAddr, err := s.AppConfig.GetGRPCListenAddr("notif_server"); err == nil && grpcAddr != "" {
 		s.grpcMu.Lock()
 		s.grpcSrv = network.NewGRPCServerWithLogger(grpcAddr, s.Logger)
 		proto_msg.RegisterNotifServiceServer(s.grpcSrv.Server, s.Notifier)
 		controlImpl := grpc_control.NewControlService(s.Controller, s.Logger)
 		grpc_control.RegisterNotifControlServiceServer(s.grpcSrv.Server, controlImpl)
+		grpcSrv := s.grpcSrv
 		s.grpcMu.Unlock()
 
 		go func() {
-			s.Logger.Info("Notification Server gRPC listening on " + grpcAddr)
-			if err := s.grpcSrv.Start(); err != nil {
+			s.Logger.Info("Notification Server gRPC listening on %s", grpcAddr)
+			if err := grpcSrv.Start(); err != nil {
 				s.Logger.Error("gRPC server failed: %v", err)
 			}
 		}()
@@ -104,22 +129,27 @@ func (s *Server) Start() error {
 	config := factory.SocketConfig{
 		Deadline: 10 * time.Minute,
 	}
-	s.serverSock, err = factory.CreateWithConfig("tcp-hello", tcpAddr, config, "server", true)
+	sock, err := factory.CreateWithConfig("tcp-hello", tcpAddr, config, "server", true)
 	if err != nil {
 		return err
 	}
-	defer s.serverSock.Close()
 
-	s.Logger.Info("Notification Server TCP listening on " + tcpAddr)
+	s.sockMu.Lock()
+	select {
+	case <-s.shutdown:
+		s.sockMu.Unlock()
+		_ = sock.Close()
+		return nil
+	default:
+		s.serverSock = sock
+		s.sockMu.Unlock()
+	}
+	defer sock.Close()
 
-	// Background goroutine to handle shutdown signal
-	go func() {
-		<-s.shutdown
-		s.serverSock.Close()
-	}()
+	s.Logger.Info("Notification Server TCP listening on %s", tcpAddr)
 
 	for {
-		conn, err := s.serverSock.Accept()
+		conn, err := sock.Accept()
 		if err != nil {
 			select {
 			case <-s.shutdown:
@@ -129,6 +159,27 @@ func (s *Server) Start() error {
 				continue
 			}
 		}
-		go s.handleConnection(conn)
+
+		s.sockMu.Lock()
+		select {
+		case <-s.shutdown:
+			s.sockMu.Unlock()
+			_ = conn.Close()
+			return nil
+		default:
+			s.clients[conn] = struct{}{}
+			s.connWg.Add(1)
+			s.sockMu.Unlock()
+		}
+
+		go func(c socket_interfaces.TransportConnection) {
+			defer func() {
+				s.sockMu.Lock()
+				delete(s.clients, c)
+				s.sockMu.Unlock()
+				s.connWg.Done()
+			}()
+			s.handleConnection(c)
+		}(conn)
 	}
 }

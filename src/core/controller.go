@@ -1,22 +1,27 @@
 package notifier
 
-/*
-ESSENTIAL PROCESS:
-Provides unified management, status reporting, and alerting configuration for notif-server.
-Decouples external management interfaces (REST, gRPC, Tele-Remote) from the internal Notifier core.
-
-DATA FLOW:
-1. REST/gRPC/Tele-Remote calls Controller management methods.
-2. Controller reads or deep-copies internal Notifier configuration.
-3. Controller applies mutations to independent config copies and invokes Notifier.Reload.
-4. Active sender states and worker pools are reloaded without mutating shared in-flight maps.
-
-KEY PARAMETERS:
-- Notifier: Pointer to the core Notifier engine.
-- NotifierInfo: Public struct describing active sender tag, type, and health.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Provides unified management, status reporting, and transactional alerting
+// configuration updates for notif-server. Decouples external control planes
+// (REST, gRPC, Tele-Remote) from the internal Notifier engine.
+// Failure Policy: Rollback + ERROR on invalid provider mutations so existing
+// working providers are never destroyed by bad configuration updates.
+//
+// DATA FLOW:
+// 1. REST/gRPC/Tele-Remote calls Controller management methods.
+// 2. Controller executes atomic read-modify-validate-commit transitions under
+//    Notifier's write lock.
+// 3. Active sender states and worker pools are hot-swapped only when validation
+//    and credential decryption succeed.
+//
+// KEY PARAMETERS:
+// - Notifier: Pointer to the core Notifier engine.
+// - NotifierInfo: Public struct describing active sender tag, type, and health.
+// =============================================================================
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -27,8 +32,8 @@ import (
 
 // -----------------------------------------------------------------------------
 
-// ServerVersion defines the release version reported in status telemetry.
-// Dynamically resolved from microservice-toolbox (BuildVersion link-time flag or VERSION.txt).
+// ServerVersion defines the fallback release version resolved from VERSION.txt.
+// At runtime, Controller and Notifier prefer appConfig.GetVersion().
 var ServerVersion = toolbox_version.Get()
 
 // -----------------------------------------------------------------------------
@@ -75,6 +80,11 @@ type Controller struct {
 
 // NewController creates a new Controller instance.
 func NewController(n *Notifier) *Controller {
+	if n != nil && n.appConfig != nil {
+		if v := n.appConfig.GetVersion(); v != "" {
+			ServerVersion = v
+		}
+	}
 	return &Controller{notifier: n}
 }
 
@@ -125,7 +135,6 @@ func (c *Controller) SendTestNotification(level, title, message string) error {
 		Tags:    tags,
 	}
 
-	// Queue to engine channel via Notify
 	if err := c.notifier.Notify(msg); err != nil {
 		c.notifier.Logger.Error("NotifChan buffer full! Dropped test notification message: %s", finalMsg)
 		return err
@@ -233,85 +242,117 @@ func (c *Controller) GetAlertingConfig() map[string]map[string]string {
 
 // -----------------------------------------------------------------------------
 
-// SetAlertingConfig updates a specific setting for a notification provider.
+// updateConfigAtomic serializes read-modify-validate-commit operations under notifier.mu
+// so concurrent SetAlertingConfig, AddProvider, and RemoveProvider calls never overwrite one another.
+func (c *Controller) updateConfigAtomic(mutate func(conf map[string]map[string]string) error) error {
+	c.notifier.mu.Lock()
+	var onUpdate func()
+	defer func() {
+		c.notifier.mu.Unlock()
+		if onUpdate != nil {
+			go onUpdate()
+		}
+	}()
+
+	if c.notifier.isStopping {
+		return errors.New("notifier is shutting down")
+	}
+
+	newConf := cloneConfig(c.notifier.currentConf)
+	if err := mutate(newConf); err != nil {
+		return err
+	}
+
+	if err := c.notifier.applyReloadLocked(newConf, true); err != nil {
+		return err
+	}
+	onUpdate = c.notifier.OnUpdate
+	return nil
+}
+
+// -----------------------------------------------------------------------------
+
+// SetAlertingConfig updates a specific setting for a notification provider atomically.
 func (c *Controller) SetAlertingConfig(tag, key, value string) error {
-	c.notifier.mu.Lock()
-	newConf := cloneConfig(c.notifier.currentConf)
-	if _, ok := newConf[tag]; !ok {
-		newConf[tag] = make(map[string]string)
+	tag = strings.TrimSpace(tag)
+	key = strings.TrimSpace(key)
+	if tag == "" || key == "" {
+		return errors.New("provider tag and setting key cannot be empty")
 	}
-	newConf[tag][key] = value
-	c.notifier.mu.Unlock()
 
-	// Trigger reload with the newly cloned configuration so change detection succeeds
-	c.notifier.Reload(newConf)
-	return nil
+	return c.updateConfigAtomic(func(newConf map[string]map[string]string) error {
+		if _, ok := newConf[tag]; !ok {
+			newConf[tag] = make(map[string]string)
+		}
+		newConf[tag][key] = value
+		return nil
+	})
 }
 
 // -----------------------------------------------------------------------------
 
-// AddProvider initializes a new provider section with default template.
+// AddProvider initializes a new provider section with default template atomically.
 func (c *Controller) AddProvider(tag, platType string) error {
-	c.notifier.mu.Lock()
-	if _, ok := c.notifier.currentConf[tag]; ok {
-		c.notifier.mu.Unlock()
-		return fmt.Errorf("provider with tag '%s' already exists", tag)
+	tag = strings.TrimSpace(tag)
+	pType := strings.ToUpper(strings.TrimSpace(platType))
+	if tag == "" {
+		return errors.New("provider tag cannot be empty")
+	}
+	if !supportedPlatformTypes[pType] {
+		return fmt.Errorf("unsupported provider type '%s'", platType)
 	}
 
-	newConf := cloneConfig(c.notifier.currentConf)
-	c.notifier.mu.Unlock()
+	return c.updateConfigAtomic(func(newConf map[string]map[string]string) error {
+		if _, ok := newConf[tag]; ok {
+			return fmt.Errorf("provider with tag '%s' already exists", tag)
+		}
 
-	pType := strings.ToUpper(platType)
-	template := map[string]string{
-		"TYPE":     pType,
-		"LOGLEVEL": "INFO",
-		"TAG":      tag,
-	}
+		template := map[string]string{
+			"TYPE":     pType,
+			"LOGLEVEL": "INFO",
+			"TAG":      tag,
+		}
 
-	switch pType {
-	case "TELEGRAM":
-		template["TOKEN"] = ""
-		template["CHATID"] = ""
-		template["URL"] = "https://api.telegram.org"
-	case "DISCORD":
-		template["URL"] = ""
-	case "MATRIX":
-		template["URL"] = ""
-	case "GMAIL":
-		template["FROM"] = ""
-		template["TO"] = ""
-		template["PASSWD"] = ""
-		template["SMTP_HOST"] = "smtp.gmail.com"
-		template["SMTP_PORT"] = "587"
-		template["ATTACHMENT_DIR"] = ""
-	}
+		switch pType {
+		case "TELEGRAM":
+			template["TOKEN"] = ""
+			template["CHATID"] = ""
+			template["URL"] = "https://api.telegram.org"
+		case "DISCORD":
+			template["URL"] = ""
+		case "MATRIX":
+			template["URL"] = ""
+		case "GMAIL":
+			template["FROM"] = ""
+			template["TO"] = ""
+			template["PASSWD"] = ""
+			template["SMTP_HOST"] = "smtp.gmail.com"
+			template["SMTP_PORT"] = "587"
+			template["ATTACHMENT_DIR"] = ""
+		}
 
-	newConf[tag] = template
-	c.notifier.Reload(newConf)
-	return nil
+		newConf[tag] = template
+		return nil
+	})
 }
 
 // -----------------------------------------------------------------------------
 
-// RemoveProvider deletes a provider section.
+// RemoveProvider deletes a provider section atomically.
 func (c *Controller) RemoveProvider(tag string) error {
-	c.notifier.mu.Lock()
-	if _, ok := c.notifier.currentConf[tag]; !ok {
-		c.notifier.mu.Unlock()
-		return fmt.Errorf("provider with tag '%s' not found", tag)
-	}
-
-	newConf := cloneConfig(c.notifier.currentConf)
-	delete(newConf, tag)
-	c.notifier.mu.Unlock()
-
-	c.notifier.Reload(newConf)
-	return nil
+	tag = strings.TrimSpace(tag)
+	return c.updateConfigAtomic(func(newConf map[string]map[string]string) error {
+		if _, ok := newConf[tag]; !ok {
+			return fmt.Errorf("provider with tag '%s' not found", tag)
+		}
+		delete(newConf, tag)
+		return nil
+	})
 }
 
 // -----------------------------------------------------------------------------
 
-// GetSupportedTypes returns the list of hardcoded drivers available.
+// GetSupportedTypes returns the list of available drivers.
 func (c *Controller) GetSupportedTypes() []string {
 	return []string{"TELEGRAM", "DISCORD", "MATRIX", "GMAIL"}
 }
@@ -320,17 +361,24 @@ func (c *Controller) GetSupportedTypes() []string {
 // Helper Functions
 // -----------------------------------------------------------------------------
 
+func cloneSectionMap(kv map[string]string) map[string]string {
+	if kv == nil {
+		return make(map[string]string)
+	}
+	sectionClone := make(map[string]string, len(kv))
+	for k, v := range kv {
+		sectionClone[k] = v
+	}
+	return sectionClone
+}
+
 func cloneConfig(original map[string]map[string]string) map[string]map[string]string {
 	if original == nil {
 		return make(map[string]map[string]string)
 	}
 	clone := make(map[string]map[string]string, len(original))
 	for section, kv := range original {
-		sectionClone := make(map[string]string, len(kv))
-		for k, v := range kv {
-			sectionClone[k] = v
-		}
-		clone[section] = sectionClone
+		clone[section] = cloneSectionMap(kv)
 	}
 	return clone
 }

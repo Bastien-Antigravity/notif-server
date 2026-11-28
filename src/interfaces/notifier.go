@@ -1,35 +1,41 @@
 package interfaces
 
-/*
-ESSENTIAL PROCESS:
-Defines the core Notifier interfaces for the server.
-Supports both structured and raw binary notification ingestion.
-
-DATA FLOW:
-1. External sources call Notify or SendRaw.
-2. Ingestion layer queues the message for dispatch.
-
-KEY PARAMETERS:
-- msg: Structured notification message with tags and attachment.
-- data: Raw binary payload (Cap'n Proto).
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Defines the core Notifier ingestion and configuration interfaces for notif-server.
+// Supports both structured NotifMessage and packed Cap'n Proto binary ingestion.
+//
+// DATA FLOW:
+// 1. External sources call Notify or SendRaw.
+// 2. Ingestion layer validates state and queues the message into NotifChan.
+//
+// KEY PARAMETERS:
+// - msg: Structured notification message with level, tags, and attachment.
+// - data: Raw binary payload (packed Cap'n Proto NotifierMsg).
+// =============================================================================
 
 import (
 	"github.com/Bastien-Antigravity/universal-logger/src/utils"
 )
 
-// INotifier defines the interface for a notification service capable of sending messages.
-type INotifier interface {
-	// Notify sends a structured notification message.
+// -----------------------------------------------------------------------------
+
+// Notifier defines the interface for a notification service capable of queuing alerts.
+type Notifier interface {
+	// Notify queues a structured notification message for asynchronous delivery.
 	Notify(msg *utils.NotifMessage) error
 
-	// SendRaw sends a raw byte message (serialized).
+	// SendRaw deserializes a packed Cap'n Proto binary payload and queues it.
 	SendRaw(data []byte) error
 }
 
-// IConfigurableNotifier defines a notifier that can load its own sender configuration.
-type IConfigurableNotifier interface {
-	INotifier
-	// LoadNotifSender loads sender configurations and returns a map of log levels to tags.
+// ConfigurableNotifier defines a notifier that can reload its sender configuration.
+type ConfigurableNotifier interface {
+	Notifier
+	// LoadNotifSender loads sender configurations and returns the active level-to-tags map.
 	LoadNotifSender(notifiersConf map[string]map[string]string) map[string][]string
 }
+
+// INotifier and IConfigurableNotifier are retained as type aliases for backward compatibility.
+type INotifier = Notifier
+type IConfigurableNotifier = ConfigurableNotifier

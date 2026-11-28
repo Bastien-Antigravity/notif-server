@@ -1,21 +1,23 @@
 package notifiers
 
-/*
-ESSENTIAL PROCESS:
-Implements the Telegram notification sender.
-Handles authentication with the Telegram Bot API and executes message delivery.
-Dispatches operational and delivery messages through the ecosystem Universal Logger.
-
-DATA FLOW:
-1. NewTelegramSender parses and decrypts credentials once at instantiation.
-2. Formats payload and delivers to the Telegram sendMessage endpoint with exponential backoff.
-3. Automatically redacts bot token from transport errors to prevent credential leaks.
-
-KEY PARAMETERS:
-- token: Decrypted Telegram Bot API Token.
-- chatId: Decrypted target Telegram Chat ID.
-- baseURL: Telegram API base URL (defaults to https://api.telegram.org).
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Implements the Telegram notification sender.
+// Handles authentication with the Telegram Bot API and executes message delivery.
+// Dispatches operational and delivery messages through the ecosystem Universal Logger.
+// Failure Policy: Retry-Backoff (3 attempts with 8s HTTP timeout); redact bot token
+// on all transport errors.
+//
+// DATA FLOW:
+// 1. NewTelegramSender parses and decrypts credentials once at instantiation.
+// 2. Formats payload and delivers to the Telegram sendMessage endpoint with exponential backoff.
+// 3. Automatically redacts bot token from transport errors to prevent credential leaks.
+//
+// KEY PARAMETERS:
+// - token: Decrypted Telegram Bot API Token.
+// - chatId: Decrypted target Telegram Chat ID.
+// - baseURL: Telegram API base URL (defaults to https://api.telegram.org).
+// =============================================================================
 
 import (
 	"bytes"

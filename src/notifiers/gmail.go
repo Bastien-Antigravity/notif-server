@@ -1,26 +1,28 @@
 package notifiers
 
-/*
-ESSENTIAL PROCESS:
-Implements the Gmail notification sender via SMTP with architectural hardening.
-Handles both Port 587 (STARTTLS) and Port 465 (Implicit TLS).
-Dispatches operational and delivery messages through the ecosystem Universal Logger.
-
-DATA FLOW:
-1. Receives message payload, subject, and optional attachment path.
-2. Dial the SMTP server using net.Dialer with context support.
-3. Upgrades to TLS (if 587) or starts with TLS (if 465).
-4. Executes SMTP state machine (Auth -> Mail -> Rcpt -> Data).
-5. Respects context deadlines throughout the network operation.
-6. Logs dispatch lifecycle and delivery results through Logger.
-
-KEY PARAMETERS:
-- from: Sender email address.
-- to: Recipient email address.
-- smtp: SMTP server address (default: smtp.gmail.com).
-- port: SMTP server port (default: 587).
-- logger: Unified logger instance for operational messages.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Implements the Gmail notification sender via SMTP with architectural hardening.
+// Handles both Port 587 (STARTTLS) and Port 465 (Implicit TLS) and confines
+// attachments inside ATTACHMENT_DIR via os.OpenRoot.
+// Failure Policy: Retry-Backoff (3 attempts within context deadline); Fail-Fast
+// on forbidden attachment paths or oversized (>10 MB) files; redact password on errors.
+//
+// DATA FLOW:
+// 1. Receives message payload, subject, and optional attachment path.
+// 2. Dials the SMTP server using net.Dialer with context support.
+// 3. Upgrades to TLS (if 587) or starts with TLS (if 465).
+// 4. Executes SMTP state machine (Auth -> Mail -> Rcpt -> Data).
+// 5. Respects context deadlines throughout the network operation.
+// 6. Logs dispatch lifecycle and delivery results through Logger.
+//
+// KEY PARAMETERS:
+// - from: Sender email address.
+// - to: Recipient email address.
+// - smtp: SMTP server address (default: smtp.gmail.com).
+// - port: SMTP server port (default: 587).
+// - logger: Unified logger instance for operational messages.
+// =============================================================================
 
 import (
 	"bytes"

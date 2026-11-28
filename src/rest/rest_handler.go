@@ -1,21 +1,23 @@
 package rest
 
-/*
-ESSENTIAL PROCESS:
-Provides HTTP REST endpoints and hosts OpenMFE web component assets for notif-server.
-Allows external clients and web-interface to inspect notifiers, send test notifications,
-and dynamically reconfigure alerting providers.
-
-DATA FLOW:
-1. Incoming HTTP requests are matched against registered REST routes.
-2. Requests are delegated to the underlying gRPC control service implementation.
-3. Responses are serialized as JSON and returned with CORS headers.
-
-KEY PARAMETERS:
-- logger: Unified logger instance.
-- control: ControlServiceImpl instance wrapping NotifController.
-- server: HTTP server reference for graceful shutdown.
-*/
+// =============================================================================
+// ESSENTIAL PROCESS:
+// Provides HTTP REST endpoints and hosts OpenMFE web component assets for notif-server.
+// Allows external clients and web-interface to inspect notifiers, send test notifications,
+// and dynamically reconfigure alerting providers.
+// Failure Policy: Bounded 1 MB request bodies, strict HTTP method validation, and
+// bounded HTTP server read/write/idle timeouts.
+//
+// DATA FLOW:
+// 1. Incoming HTTP requests are matched against registered REST routes.
+// 2. Payloads are size-bounded via http.MaxBytesReader and delegated to ControlServiceImpl.
+// 3. Responses are serialized as JSON and returned with CORS headers.
+//
+// KEY PARAMETERS:
+// - logger: Unified logger instance.
+// - control: ControlServiceImpl instance wrapping NotifController.
+// - server: HTTP server reference for graceful shutdown.
+// =============================================================================
 
 import (
 	"context"
@@ -37,10 +39,13 @@ import (
 //go:embed mfe.js
 var mfeJS string
 
+const maxRESTBodyBytes = 1 << 20 // 1 MB maximum JSON body payload
+
 // -----------------------------------------------------------------------------
 // RESTHandler handles HTTP management requests
 // -----------------------------------------------------------------------------
 
+// RESTHandler exposes HTTP REST management endpoints and embedded OpenMFE assets.
 type RESTHandler struct {
 	logger     unilog_interfaces.Logger
 	controller notif_core.NotifController
@@ -52,7 +57,7 @@ type RESTHandler struct {
 
 // -----------------------------------------------------------------------------
 
-// NewRESTHandler creates a new RESTHandler instance
+// NewRESTHandler creates a new RESTHandler instance.
 func NewRESTHandler(controller notif_core.NotifController, logger unilog_interfaces.Logger) *RESTHandler {
 	return &RESTHandler{
 		logger:     logger,
@@ -61,6 +66,8 @@ func NewRESTHandler(controller notif_core.NotifController, logger unilog_interfa
 	}
 }
 
+// -----------------------------------------------------------------------------
+
 // SetAppConfig attaches the ecosystem AppConfig for live endpoint resolution in /api/v1/contracts.
 func (h *RESTHandler) SetAppConfig(cfg *toolbox_config.AppConfig) {
 	h.appConfig = cfg
@@ -68,7 +75,7 @@ func (h *RESTHandler) SetAppConfig(cfg *toolbox_config.AppConfig) {
 
 // -----------------------------------------------------------------------------
 
-// RegisterRoutes registers the REST routes to the provided mux
+// RegisterRoutes registers the REST routes to the provided mux.
 func (h *RESTHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/v1/notifiers/list", h.handleListNotifiers)
 	mux.HandleFunc("/api/v1/notif/test", h.handleSendTest)
@@ -84,7 +91,7 @@ func (h *RESTHandler) RegisterRoutes(mux *http.ServeMux) {
 	// Serve embedded static files (OpenMFE Web Component bundles)
 	mfeHandler := func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript")
-		w.Write([]byte(mfeJS))
+		_, _ = w.Write([]byte(mfeJS))
 	}
 	mux.HandleFunc("/static/js/mfe-loader.js", mfeHandler)
 	mux.HandleFunc("/static/mfe.js", mfeHandler)
@@ -97,12 +104,15 @@ func (h *RESTHandler) handleListNotifiers(w http.ResponseWriter, r *http.Request
 	h.sendJSON(w, resp)
 }
 
+// -----------------------------------------------------------------------------
+
 func (h *RESTHandler) handleSendTest(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRESTBodyBytes)
 	var req struct {
 		Level   string `json:"level"`
 		Title   string `json:"title"`
@@ -140,20 +150,32 @@ func (h *RESTHandler) handleSendTest(w http.ResponseWriter, r *http.Request) {
 	h.sendJSON(w, resp)
 }
 
+// -----------------------------------------------------------------------------
+
 func (h *RESTHandler) handleReloadConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	resp, _ := h.control.ReloadConfig(r.Context(), &grpc_control.ReloadConfigRequest{})
 	h.sendJSON(w, resp)
 }
+
+// -----------------------------------------------------------------------------
 
 func (h *RESTHandler) handleStatus(w http.ResponseWriter, r *http.Request) {
 	resp, _ := h.control.GetStatus(r.Context(), &grpc_control.GetStatusRequest{})
 	h.sendJSON(w, resp)
 }
 
+// -----------------------------------------------------------------------------
+
 func (h *RESTHandler) handleGetAlertingConfig(w http.ResponseWriter, r *http.Request) {
 	resp, _ := h.control.GetAlertingConfig(r.Context(), &grpc_control.GetAlertingConfigRequest{})
 	h.sendJSON(w, resp)
 }
+
+// -----------------------------------------------------------------------------
 
 func (h *RESTHandler) handleSetAlertingConfig(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -161,6 +183,7 @@ func (h *RESTHandler) handleSetAlertingConfig(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRESTBodyBytes)
 	var req grpc_control.SetAlertingConfigRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
@@ -171,12 +194,15 @@ func (h *RESTHandler) handleSetAlertingConfig(w http.ResponseWriter, r *http.Req
 	h.sendJSON(w, resp)
 }
 
+// -----------------------------------------------------------------------------
+
 func (h *RESTHandler) handleAddProvider(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRESTBodyBytes)
 	var req grpc_control.AddProviderRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
@@ -187,12 +213,15 @@ func (h *RESTHandler) handleAddProvider(w http.ResponseWriter, r *http.Request) 
 	h.sendJSON(w, resp)
 }
 
+// -----------------------------------------------------------------------------
+
 func (h *RESTHandler) handleRemoveProvider(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxRESTBodyBytes)
 	var req grpc_control.RemoveProviderRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid request body", http.StatusBadRequest)
@@ -203,6 +232,8 @@ func (h *RESTHandler) handleRemoveProvider(w http.ResponseWriter, r *http.Reques
 	h.sendJSON(w, resp)
 }
 
+// -----------------------------------------------------------------------------
+
 func (h *RESTHandler) handleGetSupportedTypes(w http.ResponseWriter, r *http.Request) {
 	resp, _ := h.control.GetSupportedTypes(r.Context(), &grpc_control.GetSupportedTypesRequest{})
 	h.sendJSON(w, resp)
@@ -212,7 +243,7 @@ func (h *RESTHandler) handleGetSupportedTypes(w http.ResponseWriter, r *http.Req
 
 func (h *RESTHandler) sendJSON(w http.ResponseWriter, data interface{}) {
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(data)
+	_ = json.NewEncoder(w).Encode(data)
 }
 
 // -----------------------------------------------------------------------------
@@ -226,7 +257,7 @@ func (h *RESTHandler) Handler() http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS, PUT, DELETE")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		if r.Method == "OPTIONS" {
+		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -236,7 +267,7 @@ func (h *RESTHandler) Handler() http.Handler {
 
 // -----------------------------------------------------------------------------
 
-// StartServer starts an HTTP server for the REST API on the specified address (e.g. "127.0.0.1:1029" or ":1029").
+// StartServer starts an HTTP server for the REST API on the specified address.
 func (h *RESTHandler) StartServer(addr string) error {
 	if !strings.Contains(addr, ":") {
 		addr = ":" + addr
@@ -245,10 +276,12 @@ func (h *RESTHandler) StartServer(addr string) error {
 
 	h.mu.Lock()
 	h.server = &http.Server{
-		Addr:         addr,
-		Handler:      h.Handler(),
-		ReadTimeout:  5 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		Addr:              addr,
+		Handler:           h.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	server := h.server
 	h.mu.Unlock()
