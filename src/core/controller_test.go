@@ -296,3 +296,58 @@ func TestInitDefaultProvidersPreservedAcrossControllerUpdates(t *testing.T) {
 	_, ok := findNotifierStatus(n.GetActiveNotifiers(), "telegram")
 	assert.True(t, ok, "Default telegram sender must remain mounted after controller mutations")
 }
+
+// -----------------------------------------------------------------------------
+
+func TestLiveConfigWithEcosystemSectionsDoesNotPolluteAlertingConfigOrBlockAddProvider(t *testing.T) {
+	ac := newIsolatedTestConfig(t)
+	// Simulate config-server populating LiveConfig with general ecosystem sections
+	ecosystemLiveConf := map[string]map[string]string{
+		"common": {
+			"name":      "common",
+			"public_ip": "127.0.0.1",
+		},
+		"local": {
+			"log_level": "INFO",
+		},
+		"config_server": {
+			"ip":        "127.0.0.1",
+			"port":      "3306",
+			"rest_port": "3308",
+		},
+		"timescale_db": {
+			"ip":   "127.0.0.1",
+			"port": "5432",
+			"user": "dbuser",
+		},
+		"watchdog_agent": {
+			"ip":   "127.0.0.1",
+			"port": "9090",
+		},
+	}
+	ac.Config.LiveConfig.Store(&ecosystemLiveConf)
+
+	n := NewNotifier(ac, &testNotifierLogger{}, "LiveConfigFilterTest")
+	defer n.Stop()
+
+	c := NewController(n)
+
+	// 1. GetAlertingConfig() must NOT contain unrelated ecosystem sections (common, local, config_server, etc.)
+	cfg := c.GetAlertingConfig()
+	assert.Empty(t, cfg, "Unrelated ecosystem configuration sections must never pollute alerting provider config")
+
+	// 2. Adding a new provider via OpenMFE / Controller must succeed cleanly
+	require.NoError(t, c.AddProvider("discord_alerts", "DISCORD"))
+	require.NoError(t, c.SetAlertingConfig("discord_alerts", "URL", "https://discord.com/api/webhooks/123/abc"))
+
+	// 3. Subsequent LiveConfig broadcast from config-server must neither pollute currentConf nor wipe runtime providers
+	n.ReloadFromLiveConfig(ecosystemLiveConf)
+
+	cfgAfter := c.GetAlertingConfig()
+	require.Len(t, cfgAfter, 1, "Only the alerting provider section should exist in GetAlertingConfig")
+	require.Contains(t, cfgAfter, "discord_alerts")
+	assert.Equal(t, "DISCORD", cfgAfter["discord_alerts"]["TYPE"])
+	assert.NotContains(t, cfgAfter, "common")
+	assert.NotContains(t, cfgAfter, "config_server")
+	assert.NotContains(t, cfgAfter, "timescale_db")
+}

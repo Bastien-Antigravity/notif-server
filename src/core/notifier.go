@@ -146,10 +146,10 @@ func NewNotifier(appConfig *toolbox_config.AppConfig, logger log_interfaces.Logg
 
 	curNotifier.Logger.AddMetadata("component", "notifier")
 
-	// 1. Initial Load from LiveConfig if present
+	// 1. Initial Load from LiveConfig if present (filtering strictly to alerting provider sections)
 	if appConfig != nil && appConfig.Config != nil {
 		if liveConf := appConfig.Config.LiveConfig.Load(); liveConf != nil {
-			curNotifier.Reload(*liveConf)
+			curNotifier.ReloadFromLiveConfig(*liveConf)
 		}
 	}
 
@@ -160,7 +160,7 @@ func NewNotifier(appConfig *toolbox_config.AppConfig, logger log_interfaces.Logg
 	if appConfig != nil && appConfig.Config != nil {
 		appConfig.Config.OnLiveConfUpdate(func(newConf map[string]map[string]string) {
 			curNotifier.Logger.Info("Live configuration update received. Reloading senders...")
-			curNotifier.Reload(newConf)
+			curNotifier.ReloadFromLiveConfig(newConf)
 			curNotifier.InitDefaultProviders()
 		})
 	}
@@ -237,7 +237,7 @@ func (notifier *Notifier) InitDefaultProviders() {
 		"TOKEN":    token,
 		"CHATID":   chatID,
 		"URL":      url,
-		"LOGLEVEL": "CRITICAL,ERROR,WARNING,INFO",
+		"LOGLEVEL": "CRITICAL,ERROR,WARNING",
 	}
 	notifier.startSenderLocked("TELEGRAM", "telegram", conf, nil)
 
@@ -273,6 +273,38 @@ func (notifier *Notifier) addLevelTagLocked(level, tag string) {
 // senders that have changed or were added/removed.
 func (notifier *Notifier) Reload(newConf map[string]map[string]string) {
 	_ = notifier.ReloadWithError(newConf, false)
+}
+
+// -----------------------------------------------------------------------------
+
+// ReloadFromLiveConfig ingests a full ecosystem LiveConfig broadcast from distributed-config,
+// extracting ONLY valid alerting provider sections (TELEGRAM, DISCORD, MATRIX, GMAIL) while
+// preserving runtime-added providers and never polluting currentConf with unrelated service sections.
+func (notifier *Notifier) ReloadFromLiveConfig(liveConf map[string]map[string]string) {
+	notifier.mu.Lock()
+	var onUpdate func()
+	defer func() {
+		notifier.mu.Unlock()
+		if onUpdate != nil {
+			go onUpdate()
+		}
+	}()
+
+	if notifier.isStopping {
+		return
+	}
+
+	// Start with existing alerting providers so runtime-added providers are not wiped by unrelated config-server pushes
+	merged := cloneConfig(notifier.currentConf)
+	for sectionName, sectionConf := range liveConf {
+		if _, ok := resolvePlatformType(sectionName, sectionConf); ok {
+			merged[sectionName] = cloneSectionMap(sectionConf)
+		}
+	}
+
+	if err := notifier.applyReloadLocked(merged, false); err == nil {
+		onUpdate = notifier.OnUpdate
+	}
 }
 
 // -----------------------------------------------------------------------------
@@ -534,7 +566,16 @@ func (notifier *Notifier) applyReloadLocked(newConf map[string]map[string]string
 		}
 	}
 
-	nextConf := cloneConfig(newConf)
+	// Only persist valid alerting provider sections in currentConf — never store unrelated
+	// microservice sections (e.g. common, local, config_server, timescale_db) from LiveConfig.
+	nextConf := make(map[string]map[string]string, len(activeTags))
+	for sectionName := range activeTags {
+		secCopy := cloneSectionMap(newConf[sectionName])
+		if sp, ok := staged[sectionName]; ok && secCopy["TYPE"] == "" && secCopy["type"] == "" {
+			secCopy["TYPE"] = sp.platType
+		}
+		nextConf[sectionName] = secCopy
+	}
 
 	// Stage 3: Preserve default telegram provider if it's active and not overridden in newConf
 	if _, hasTelegram := activeTags["telegram"]; !hasTelegram && !strict {

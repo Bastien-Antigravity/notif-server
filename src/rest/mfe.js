@@ -55,6 +55,24 @@ const BaseElementClass = (typeof window !== 'undefined' && window.BastienMFEElem
             if (this.pollTimers) this.pollTimers.forEach(t => clearInterval(t));
             this.pollTimers = [];
         }
+        async apiFetchRaw(endpoint, options = {}) {
+            const clean = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
+            const method = String(options.method || 'GET').toUpperCase();
+            const headers = { 'Accept': 'application/json', ...(options.headers || {}) };
+            if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(method) && !headers['X-CSRF-Token'] && typeof window !== 'undefined' && window.CSRF_TOKEN) {
+                headers['X-CSRF-Token'] = window.CSRF_TOKEN;
+            }
+            if (typeof options.body === 'string' && !headers['Content-Type']) {
+                headers['Content-Type'] = 'application/json';
+            }
+            const opts = { ...options, method, headers };
+            let res = await fetch(`${this.baseUrl}${clean}`, opts).catch(() => null);
+            if ((!res || !res.ok) && typeof window !== 'undefined' && window.location && this.baseUrl !== window.location.origin) {
+                res = await fetch(`${window.location.origin}${clean}`, opts).catch(() => null);
+            }
+            const data = res ? await res.json().catch(() => null) : null;
+            return { ok: Boolean(res && res.ok), status: res ? res.status : 0, data, response: res };
+        }
     };
 
 class NotifServerMFE extends BaseElementClass {
@@ -761,23 +779,13 @@ class NotifServerMFE extends BaseElementClass {
             const payload = { level, title, message };
             if (tag) payload.tag = tag;
 
-            let url = `${this.baseUrl}/api/v1/notif/test`;
-            let res = await fetch(url, {
+            const res = await this.apiFetchRaw('/api/v1/notif/test', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
-            }).catch(() => null);
+            });
 
-            if ((!res || !res.ok) && typeof window !== 'undefined' && this.baseUrl !== window.location.origin) {
-                res = await fetch(`${window.location.origin}/api/v1/notif/test`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(payload)
-                }).catch(() => null);
-            }
-
-            const data = res ? await res.json().catch(() => ({})) : {};
-            if (res && res.ok && data.success) {
+            const data = res.data || {};
+            if (res.ok && data.success) {
                 this.showToast(data.message || 'Test notification queued for dispatch!', 'success');
                 if (!tag && this.dom.testMessage) this.dom.testMessage.value = '';
                 setTimeout(() => Promise.all([this.loadStatus(), this.loadNotifiers()]), 1000);
@@ -791,23 +799,13 @@ class NotifServerMFE extends BaseElementClass {
 
     async submitAddProvider(tag, type) {
         try {
-            let url = `${this.baseUrl}/api/v1/config/alerting/add`;
-            let res = await fetch(url, {
+            const res = await this.apiFetchRaw('/api/v1/config/alerting/add', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ tag, type })
-            }).catch(() => null);
+            });
 
-            if ((!res || !res.ok) && typeof window !== 'undefined' && this.baseUrl !== window.location.origin) {
-                res = await fetch(`${window.location.origin}/api/v1/config/alerting/add`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ tag, type })
-                }).catch(() => null);
-            }
-
-            const data = res ? await res.json().catch(() => ({})) : {};
-            if (res && res.ok && data.success) {
+            const data = res.data || {};
+            if (res.ok && data.success) {
                 this.showToast(`Alerting provider '${tag}' initialized successfully.`, 'success');
                 await this.loadAll();
             } else {
@@ -820,23 +818,13 @@ class NotifServerMFE extends BaseElementClass {
 
     async submitEditConfig(platform, key, value) {
         try {
-            let url = `${this.baseUrl}/api/v1/config/alerting/set`;
-            let res = await fetch(url, {
+            const res = await this.apiFetchRaw('/api/v1/config/alerting/set', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ platform, key, value })
-            }).catch(() => null);
+            });
 
-            if ((!res || !res.ok) && typeof window !== 'undefined' && this.baseUrl !== window.location.origin) {
-                res = await fetch(`${window.location.origin}/api/v1/config/alerting/set`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ platform, key, value })
-                }).catch(() => null);
-            }
-
-            const data = res ? await res.json().catch(() => ({})) : {};
-            if (res && res.ok && data.success) {
+            const data = res.data || {};
+            if (res.ok && data.success) {
                 this.showToast(`Updated ${platform} -> ${key} live.`, 'success');
                 await this.loadAll();
             } else {
@@ -848,27 +836,17 @@ class NotifServerMFE extends BaseElementClass {
     }
 
     async deleteProvider(platform) {
-        if (!confirm(`Are you sure you want to permanently delete the alerting provider '${platform}'? This cannot be undone.`)) {
+        if (typeof confirm === 'function' && !confirm(`Are you sure you want to permanently delete the alerting provider '${platform}'? This cannot be undone.`)) {
             return;
         }
         try {
-            let url = `${this.baseUrl}/api/v1/config/alerting/remove`;
-            let res = await fetch(url, {
+            const res = await this.apiFetchRaw('/api/v1/config/alerting/remove', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ tag: platform })
-            }).catch(() => null);
+            });
 
-            if ((!res || !res.ok) && typeof window !== 'undefined' && this.baseUrl !== window.location.origin) {
-                res = await fetch(`${window.location.origin}/api/v1/config/alerting/remove`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ tag: platform })
-                }).catch(() => null);
-            }
-
-            const data = res ? await res.json().catch(() => ({})) : {};
-            if (res && res.ok && data.success) {
+            const data = res.data || {};
+            if (res.ok && data.success) {
                 this.showToast(`Provider '${platform}' removed.`, 'success');
                 await this.loadAll();
             } else {
@@ -880,18 +858,14 @@ class NotifServerMFE extends BaseElementClass {
     }
 
     async reloadSenders() {
-        if (!confirm("Are you sure you want to reload all sender configurations? This will apply the baseline or latest memory-mapped updates.")) {
+        if (typeof confirm === 'function' && !confirm("Are you sure you want to reload all sender configurations? This will apply the baseline or latest memory-mapped updates.")) {
             return;
         }
         try {
-            let url = `${this.baseUrl}/api/v1/config/reload`;
-            let res = await fetch(url, { method: 'POST' }).catch(() => null);
-            if ((!res || !res.ok) && typeof window !== 'undefined' && this.baseUrl !== window.location.origin) {
-                res = await fetch(`${window.location.origin}/api/v1/config/reload`, { method: 'POST' }).catch(() => null);
-            }
+            const res = await this.apiFetchRaw('/api/v1/config/reload', { method: 'POST' });
 
-            const data = res ? await res.json().catch(() => ({})) : {};
-            if (res && res.ok && data.success) {
+            const data = res.data || {};
+            if (res.ok && data.success) {
                 this.showToast('Sender engines reloaded successfully.', 'success');
                 await this.loadAll();
             } else {
