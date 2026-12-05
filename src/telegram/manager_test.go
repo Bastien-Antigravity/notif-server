@@ -17,7 +17,7 @@ import (
 	"strings"
 	"testing"
 
-	notif_core "github.com/Bastien-Antigravity/notif-server/src/core"
+	"github.com/Bastien-Antigravity/notif-server/src/models"
 	"github.com/Bastien-Antigravity/notif-server/src/sanitizer"
 
 	"github.com/stretchr/testify/assert"
@@ -30,7 +30,7 @@ type mockMenuController struct {
 	config map[string]map[string]string
 }
 
-func (m *mockMenuController) ListNotifiers() []notif_core.NotifierInfo                          { return nil }
+func (m *mockMenuController) ListNotifiers() []models.NotifierInfo                          { return nil }
 func (m *mockMenuController) SendTestNotification(level, title, message string) error           { return nil }
 func (m *mockMenuController) SendTestNotificationToTag(tag, level, title, message string) error { return nil }
 func (m *mockMenuController) ReloadConfig() error                                               { return nil }

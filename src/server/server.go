@@ -22,10 +22,10 @@ package server
 import (
 	"fmt"
 	"sync"
-	"time"
 
-	notifier "github.com/Bastien-Antigravity/notif-server/src/core"
+	"github.com/Bastien-Antigravity/notif-server/src/core"
 	"github.com/Bastien-Antigravity/notif-server/src/grpc_control"
+	notif_interfaces "github.com/Bastien-Antigravity/notif-server/src/interfaces"
 	proto_msg "github.com/Bastien-Antigravity/notif-server/src/schemas/protobuf"
 
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
@@ -41,8 +41,8 @@ import (
 type Server struct {
 	Logger     interfaces.Logger
 	AppConfig  *toolbox_config.AppConfig
-	Notifier   *notifier.Notifier
-	Controller notifier.NotifController
+	Notifier   *core.Notifier
+	Controller notif_interfaces.NotifController
 	shutdown   chan struct{}
 	stopOnce   sync.Once
 	sockMu     sync.Mutex
@@ -56,7 +56,7 @@ type Server struct {
 // -----------------------------------------------------------------------------
 
 // NewServer creates a new Notification Server.
-func NewServer(ac *toolbox_config.AppConfig, logger interfaces.Logger, notif *notifier.Notifier, controller notifier.NotifController) *Server {
+func NewServer(ac *toolbox_config.AppConfig, logger interfaces.Logger, notif *core.Notifier, controller notif_interfaces.NotifController) *Server {
 	return &Server{
 		AppConfig:  ac,
 		Logger:     logger,
@@ -109,7 +109,7 @@ func (s *Server) Start() error {
 	if grpcAddr, err := s.AppConfig.GetGRPCListenAddr("notif_server"); err == nil && grpcAddr != "" {
 		s.grpcMu.Lock()
 		s.grpcSrv = network.NewGRPCServerWithLogger(grpcAddr, s.Logger)
-		proto_msg.RegisterNotifServiceServer(s.grpcSrv.Server, s.Notifier)
+		proto_msg.RegisterNotifServiceServer(s.grpcSrv.Server, NewGRPCIngestServer(s.Notifier))
 		controlImpl := grpc_control.NewControlService(s.Controller, s.Logger)
 		grpc_control.RegisterNotifControlServiceServer(s.grpcSrv.Server, controlImpl)
 		grpcSrv := s.grpcSrv
@@ -125,11 +125,8 @@ func (s *Server) Start() error {
 		s.Logger.Debug("gRPC address not configured for notif_server; skipping gRPC listener: %v", err)
 	}
 
-	// 3. Start TCP Server with 10-minute idle timeout configuration
-	config := factory.SocketConfig{
-		Deadline: 10 * time.Minute,
-	}
-	sock, err := factory.CreateWithConfig("tcp-hello", tcpAddr, config, "server", true)
+	// 3. Start TCP Server with hybrid deployment-aware idle timeout (10m local / 3m Docker)
+	sock, err := factory.CreateHybrid("tcp-hello", tcpAddr, "", "server", true)
 	if err != nil {
 		return err
 	}

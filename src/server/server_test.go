@@ -27,7 +27,7 @@ import (
 	"testing"
 	"time"
 
-	notifier "github.com/Bastien-Antigravity/notif-server/src/core"
+	"github.com/Bastien-Antigravity/notif-server/src/core"
 
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 	factory "github.com/Bastien-Antigravity/safe-socket"
@@ -141,7 +141,7 @@ func TestServerConnection(t *testing.T) {
 
 	ml := &mockLogger{}
 	ul := logger.NewUniLog(ml)
-	nt := notifier.NewNotifier(ac, ul, "TestServer")
+	nt := core.NewNotifier(ac, ul, "TestServer")
 	defer nt.Stop()
 	srv := NewServer(ac, ul, nt, nil)
 

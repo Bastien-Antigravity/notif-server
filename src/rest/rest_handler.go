@@ -29,8 +29,8 @@ import (
 	"sync"
 	"time"
 
-	notif_core "github.com/Bastien-Antigravity/notif-server/src/core"
 	"github.com/Bastien-Antigravity/notif-server/src/grpc_control"
+	notif_interfaces "github.com/Bastien-Antigravity/notif-server/src/interfaces"
 
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
 	unilog_interfaces "github.com/Bastien-Antigravity/universal-logger/src/interfaces"
@@ -48,7 +48,7 @@ const maxRESTBodyBytes = 1 << 20 // 1 MB maximum JSON body payload
 // RESTHandler exposes HTTP REST management endpoints and embedded OpenMFE assets.
 type RESTHandler struct {
 	logger     unilog_interfaces.Logger
-	controller notif_core.NotifController
+	controller notif_interfaces.NotifController
 	control    *grpc_control.ControlServiceImpl
 	appConfig  *toolbox_config.AppConfig
 	server     *http.Server
@@ -58,7 +58,7 @@ type RESTHandler struct {
 // -----------------------------------------------------------------------------
 
 // NewRESTHandler creates a new RESTHandler instance.
-func NewRESTHandler(controller notif_core.NotifController, logger unilog_interfaces.Logger) *RESTHandler {
+func NewRESTHandler(controller notif_interfaces.NotifController, logger unilog_interfaces.Logger) *RESTHandler {
 	return &RESTHandler{
 		logger:     logger,
 		controller: controller,

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	notif_core "github.com/Bastien-Antigravity/notif-server/src/core"
+	"github.com/Bastien-Antigravity/notif-server/src/models"
 	unilog_interfaces "github.com/Bastien-Antigravity/universal-logger/src/interfaces"
 )
 
@@ -48,8 +48,8 @@ type mockNotifControl struct {
 	lastTargetedTo string
 }
 
-func (m *mockNotifControl) ListNotifiers() []notif_core.NotifierInfo {
-	return []notif_core.NotifierInfo{
+func (m *mockNotifControl) ListNotifiers() []models.NotifierInfo {
+	return []models.NotifierInfo{
 		{Name: "telegram_ops", Type: "telegram", Healthy: true},
 	}
 }

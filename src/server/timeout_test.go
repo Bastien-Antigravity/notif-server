@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	notifier "github.com/Bastien-Antigravity/notif-server/src/core"
+	"github.com/Bastien-Antigravity/notif-server/src/core"
 	notifier_interfaces "github.com/Bastien-Antigravity/notif-server/src/interfaces"
 
 	factory "github.com/Bastien-Antigravity/safe-socket"
@@ -41,7 +41,7 @@ func TestIdleTimeoutFix(t *testing.T) {
 
 	ml := &mockLogger{}
 	ul := logger.NewUniLog(ml)
-	nt := &notifier.Notifier{
+	nt := &core.Notifier{
 		Name:           "TimeoutTest",
 		NotifChan:      make(chan *utils.NotifMessage, 10),
 		TagToSenderMap: make(map[string]notifier_interfaces.NotifSender),
@@ -68,7 +68,7 @@ func TestIdleTimeoutFix(t *testing.T) {
 	defer client.Close()
 	_ = client.SetIdleTimeout(0)
 
-	handler := notifier.NewNotifHandler("test")
+	handler := core.NewNotifHandler("test")
 
 	time.Sleep(200 * time.Millisecond)
 	msg1 := &utils.NotifMessage{Message: "Tick", Tags: []string{"TEST"}}

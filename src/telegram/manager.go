@@ -25,7 +25,8 @@ import (
 	"strconv"
 	"strings"
 
-	notif_core "github.com/Bastien-Antigravity/notif-server/src/core"
+	"github.com/Bastien-Antigravity/notif-server/src/core"
+	notif_interfaces "github.com/Bastien-Antigravity/notif-server/src/interfaces"
 	"github.com/Bastien-Antigravity/notif-server/src/sanitizer"
 
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
@@ -39,14 +40,14 @@ import (
 // MenuManager orchestrates the rebuild operations of the Telegram interactive menus.
 type MenuManager struct {
 	tc         *toolbox_teleclient.TeleClient
-	controller notif_core.NotifController
+	controller notif_interfaces.NotifController
 	logger     unilog_ifaces.Logger
 }
 
 // -----------------------------------------------------------------------------
 
 // NewMenuManager creates a new MenuManager.
-func NewMenuManager(tc *toolbox_teleclient.TeleClient, controller notif_core.NotifController, logger unilog_ifaces.Logger) *MenuManager {
+func NewMenuManager(tc *toolbox_teleclient.TeleClient, controller notif_interfaces.NotifController, logger unilog_ifaces.Logger) *MenuManager {
 	return &MenuManager{
 		tc:         tc,
 		controller: controller,
@@ -210,7 +211,7 @@ func (m *MenuManager) BuildActions() []toolbox_teleclient.Action {
 				return err
 			}
 			msg := fmt.Sprintf("Notif Server Status: Operational\nActive Notifiers: %s\nVersion: %s",
-				details["active_notifiers"], notif_core.ServerVersion)
+				details["active_notifiers"], core.ServerVersion)
 			if m.tc != nil {
 				return m.tc.SendTelemetry(msg)
 			}
@@ -235,7 +236,7 @@ func (m *MenuManager) RebuildMenu() {
 // -----------------------------------------------------------------------------
 
 // SetupTelegram initializes the Tele-Remote client, binds dynamic updates, and registers with Lifecycle Manager.
-func SetupTelegram(appConfig *toolbox_config.AppConfig, controller notif_core.NotifController, logger unilog_ifaces.Logger, onUpdateRegistry func(func()), lm *toolbox_lifecycle.Manager) {
+func SetupTelegram(appConfig *toolbox_config.AppConfig, controller notif_interfaces.NotifController, logger unilog_ifaces.Logger, onUpdateRegistry func(func()), lm *toolbox_lifecycle.Manager) {
 	addr, err := appConfig.GetGRPCListenAddr("tele_remote")
 	if err != nil || addr == "" {
 		addr, err = appConfig.GetListenAddr("tele_remote")

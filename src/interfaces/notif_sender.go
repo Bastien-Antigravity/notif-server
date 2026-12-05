@@ -30,6 +30,3 @@ type NotifSender interface {
 	GetTag() string
 	GetLogLevel() string
 }
-
-// INotifSender is retained as a type alias for backward compatibility.
-type INotifSender = NotifSender

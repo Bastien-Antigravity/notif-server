@@ -1,4 +1,4 @@
-package notifier
+package core
 
 /*
 ESSENTIAL PROCESS:
@@ -26,6 +26,7 @@ import (
 
 	toolbox_bootstrap "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/bootstrap"
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
+	"github.com/Bastien-Antigravity/notif-server/src/interfaces"
 	log_interfaces "github.com/Bastien-Antigravity/universal-logger/src/interfaces"
 	"github.com/Bastien-Antigravity/universal-logger/src/utils"
 
@@ -927,7 +928,7 @@ func BenchmarkDispatchMessage_HotPath(b *testing.B) {
 	n := &Notifier{
 		Name:           "BenchNotifier",
 		Logger:         &testNotifierLogger{},
-		TagToSenderMap: map[string]NotifSender{"telegram": &mockSender{tag: "telegram"}},
+		TagToSenderMap: map[string]interfaces.NotifSender{"telegram": &mockSender{tag: "telegram"}},
 		senderQueues:   map[string]chan *utils.NotifMessage{"telegram": make(chan *utils.NotifMessage, 1024)},
 		levelToTags:    map[string][]string{"CRITICAL": {"telegram"}},
 	}

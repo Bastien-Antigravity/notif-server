@@ -29,13 +29,11 @@ type Notifier interface {
 	SendRaw(data []byte) error
 }
 
+// -----------------------------------------------------------------------------
+
 // ConfigurableNotifier defines a notifier that can reload its sender configuration.
 type ConfigurableNotifier interface {
 	Notifier
 	// LoadNotifSender loads sender configurations and returns the active level-to-tags map.
 	LoadNotifSender(notifiersConf map[string]map[string]string) map[string][]string
 }
-
-// INotifier and IConfigurableNotifier are retained as type aliases for backward compatibility.
-type INotifier = Notifier
-type IConfigurableNotifier = ConfigurableNotifier

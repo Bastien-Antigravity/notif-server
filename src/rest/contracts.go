@@ -21,7 +21,7 @@ import (
 	"net/http"
 	"strings"
 
-	notif_core "github.com/Bastien-Antigravity/notif-server/src/core"
+	"github.com/Bastien-Antigravity/notif-server/src/core"
 	"github.com/Bastien-Antigravity/notif-server/src/grpc_control"
 	notif_proto "github.com/Bastien-Antigravity/notif-server/src/schemas/protobuf"
 
@@ -227,7 +227,7 @@ func (h *RESTHandler) handleContracts(w http.ResponseWriter, r *http.Request) {
 		supportedTypes = typesResp.Types
 	}
 
-	version := notif_core.ServerVersion
+	version := core.ServerVersion
 	if h.appConfig != nil {
 		if v := h.appConfig.GetVersion(); v != "" {
 			version = v

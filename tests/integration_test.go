@@ -1,4 +1,4 @@
-package main
+package tests
 
 // =============================================================================
 // ESSENTIAL PROCESS:
@@ -27,7 +27,7 @@ import (
 	"testing"
 	"time"
 
-	notifie "github.com/Bastien-Antigravity/notif-server/src/core"
+	"github.com/Bastien-Antigravity/notif-server/src/core"
 	"github.com/Bastien-Antigravity/notif-server/src/server"
 
 	toolbox_config "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/config"
@@ -144,13 +144,13 @@ capabilities:
 
 	ml := &mockLogger{}
 	ul := logger.NewUniLog(ml)
-	nt := notifie.NewNotifier(ac, ul, "E2E-Integration")
+	nt := core.NewNotifier(ac, ul, "E2E-Integration")
 	defer nt.Stop()
 
 	ms := &mockSender{received: make(chan string, 1)}
 	nt.RegisterSender(ms)
 
-	ctrl := notifie.NewController(nt)
+	ctrl := core.NewController(nt)
 	srv := server.NewServer(ac, ul, nt, ctrl)
 
 	addr := "127.0.0.1:" + tcpPort
@@ -167,7 +167,7 @@ capabilities:
 	require.NoError(t, err)
 	defer client.Close()
 
-	handler := notifie.NewNotifHandler("ClientSimulator")
+	handler := core.NewNotifHandler("ClientSimulator")
 	testMsg := &utils.NotifMessage{
 		Message: "CRITICAL: Reactor Leak Detected!",
 		Tags:    []string{"alert"},

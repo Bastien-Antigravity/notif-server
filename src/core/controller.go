@@ -1,4 +1,4 @@
-package notifier
+package core
 
 // =============================================================================
 // ESSENTIAL PROCESS:
@@ -17,14 +17,16 @@ package notifier
 //
 // KEY PARAMETERS:
 // - Notifier: Pointer to the core Notifier engine.
-// - NotifierInfo: Public struct describing active sender tag, type, and health.
+// - ServerVersion: Canonical service release version resolved via AppConfig / VERSION.txt.
 // =============================================================================
 
 import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
+
+	"github.com/Bastien-Antigravity/notif-server/src/interfaces"
+	"github.com/Bastien-Antigravity/notif-server/src/models"
 
 	toolbox_version "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/version"
 	unilog_utils "github.com/Bastien-Antigravity/universal-logger/src/utils"
@@ -36,42 +38,12 @@ import (
 // At runtime, Controller and Notifier prefer appConfig.GetVersion().
 var ServerVersion = toolbox_version.Get()
 
+// Ensure Controller implements interfaces.NotifController.
+var _ interfaces.NotifController = (*Controller)(nil)
+
 // -----------------------------------------------------------------------------
-// Models & Interfaces
-// -----------------------------------------------------------------------------
 
-// NotifierInfo provides a summary of an active notifier including real-time health metrics.
-type NotifierInfo struct {
-	Name                string
-	Type                string
-	Healthy             bool
-	State               string
-	QueueDepth          int
-	DeliveredCount      uint64
-	FailedCount         uint64
-	DroppedCount        uint64
-	ConsecutiveFailures int64
-	LastSuccess         time.Time
-	LastError           string
-}
-
-// NotifController defines the unified interface for notification management.
-type NotifController interface {
-	ListNotifiers() []NotifierInfo
-	SendTestNotification(level, title, message string) error
-	SendTestNotificationToTag(tag, level, title, message string) error
-	ReloadConfig() error
-	GetStatus() (map[string]string, error)
-
-	// Alerting Configuration
-	GetAlertingConfig() map[string]map[string]string
-	SetAlertingConfig(platform, key, value string) error
-	AddProvider(tag, platType string) error
-	RemoveProvider(tag string) error
-	GetSupportedTypes() []string
-}
-
-// Controller implements the NotifController interface.
+// Controller implements interfaces.NotifController.
 type Controller struct {
 	notifier *Notifier
 }
@@ -91,11 +63,11 @@ func NewController(n *Notifier) *Controller {
 // -----------------------------------------------------------------------------
 
 // ListNotifiers returns the list of configured notifiers with live health telemetry.
-func (c *Controller) ListNotifiers() []NotifierInfo {
+func (c *Controller) ListNotifiers() []models.NotifierInfo {
 	notifiers := c.notifier.GetActiveNotifiers()
-	res := make([]NotifierInfo, 0, len(notifiers))
+	res := make([]models.NotifierInfo, 0, len(notifiers))
 	for _, n := range notifiers {
-		res = append(res, NotifierInfo{
+		res = append(res, models.NotifierInfo{
 			Name:                n.Name,
 			Type:                n.Type,
 			Healthy:             n.Healthy,
@@ -122,7 +94,6 @@ func (c *Controller) SendTestNotification(level, title, message string) error {
 		finalMsg = fmt.Sprintf("[%s] %s", title, message)
 	}
 
-	// Populate target tags with all active notifiers to guarantee delivery of test messages
 	activeNotifs := c.notifier.GetActiveNotifiers()
 	tags := make([]string, 0, len(activeNotifs))
 	for _, an := range activeNotifs {
@@ -168,7 +139,6 @@ func (c *Controller) SendTestNotificationToTag(tag, level, title, message string
 		finalMsg = fmt.Sprintf("[%s] %s", title, message)
 	}
 
-	// Leave Level empty so implicit level routing does not broadcast to unrelated providers
 	msg := &unilog_utils.NotifMessage{
 		Level:   "",
 		Message: fmt.Sprintf("[%s] %s", lvl.String(), finalMsg),
@@ -242,8 +212,6 @@ func (c *Controller) GetAlertingConfig() map[string]map[string]string {
 
 // -----------------------------------------------------------------------------
 
-// updateConfigAtomic serializes read-modify-validate-commit operations under notifier.mu
-// so concurrent SetAlertingConfig, AddProvider, and RemoveProvider calls never overwrite one another.
 func (c *Controller) updateConfigAtomic(mutate func(conf map[string]map[string]string) error) error {
 	c.notifier.mu.Lock()
 	var onUpdate func()
@@ -357,8 +325,6 @@ func (c *Controller) GetSupportedTypes() []string {
 	return []string{"TELEGRAM", "DISCORD", "MATRIX", "GMAIL"}
 }
 
-// -----------------------------------------------------------------------------
-// Helper Functions
 // -----------------------------------------------------------------------------
 
 func cloneSectionMap(kv map[string]string) map[string]string {

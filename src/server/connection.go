@@ -26,7 +26,7 @@ import (
 	"strings"
 	"time"
 
-	notifier "github.com/Bastien-Antigravity/notif-server/src/core"
+	"github.com/Bastien-Antigravity/notif-server/src/core"
 
 	toolbox_wiretap "github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/wiretap"
 	safesocket "github.com/Bastien-Antigravity/safe-socket"
@@ -87,7 +87,7 @@ func (s *Server) handleConnection(sock socket_interfaces.TransportConnection) {
 			return
 		}
 
-		msg, err := notifier.DeserializeNotifMsg(data)
+		msg, err := core.DeserializeNotifMsg(data)
 		if err != nil {
 			s.Logger.Error("Error deserializing message from %s: %v", clientName, err)
 			continue

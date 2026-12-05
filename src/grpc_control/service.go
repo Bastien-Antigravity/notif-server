@@ -21,7 +21,8 @@ import (
 	"strings"
 	"time"
 
-	notif_core "github.com/Bastien-Antigravity/notif-server/src/core"
+	"github.com/Bastien-Antigravity/notif-server/src/core"
+	notif_interfaces "github.com/Bastien-Antigravity/notif-server/src/interfaces"
 	"github.com/Bastien-Antigravity/notif-server/src/sanitizer"
 
 	unilog_interfaces "github.com/Bastien-Antigravity/universal-logger/src/interfaces"
@@ -35,14 +36,14 @@ import (
 type ControlServiceImpl struct {
 	UnimplementedNotifControlServiceServer
 	Name       string
-	controller notif_core.NotifController
+	controller notif_interfaces.NotifController
 	logger     unilog_interfaces.Logger
 }
 
 // -----------------------------------------------------------------------------
 
 // NewControlService creates a new ControlServiceImpl instance.
-func NewControlService(controller notif_core.NotifController, logger unilog_interfaces.Logger) *ControlServiceImpl {
+func NewControlService(controller notif_interfaces.NotifController, logger unilog_interfaces.Logger) *ControlServiceImpl {
 	return &ControlServiceImpl{
 		Name:       "GRPCControlService",
 		controller: controller,
@@ -153,7 +154,7 @@ func (s *ControlServiceImpl) GetStatus(ctx context.Context, req *GetStatusReques
 	return &GetStatusResponse{
 		Healthy:   healthy,
 		Status:    statusText,
-		Version:   notif_core.ServerVersion,
+		Version:   core.ServerVersion,
 		Timestamp: time.Now().Unix(),
 		Details:   details,
 	}, nil

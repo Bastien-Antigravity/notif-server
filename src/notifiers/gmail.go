@@ -140,7 +140,7 @@ func NewGmailSender(gmailConf map[string]string, confName string, logger log_int
 
 // -----------------------------------------------------------------------------
 
-// SendMessage implements interfaces.INotifSender.
+// SendMessage implements interfaces.NotifSender.
 // Parameters:
 // - msg: The primary notification body text.
 // - attachment: Optional path to a file attachment.
