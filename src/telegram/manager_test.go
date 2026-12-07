@@ -30,10 +30,12 @@ type mockMenuController struct {
 	config map[string]map[string]string
 }
 
-func (m *mockMenuController) ListNotifiers() []models.NotifierInfo                          { return nil }
-func (m *mockMenuController) SendTestNotification(level, title, message string) error           { return nil }
-func (m *mockMenuController) SendTestNotificationToTag(tag, level, title, message string) error { return nil }
-func (m *mockMenuController) ReloadConfig() error                                               { return nil }
+func (m *mockMenuController) ListNotifiers() []models.NotifierInfo                    { return nil }
+func (m *mockMenuController) SendTestNotification(level, title, message string) error { return nil }
+func (m *mockMenuController) SendTestNotificationToTag(tag, level, title, message string) error {
+	return nil
+}
+func (m *mockMenuController) ReloadConfig() error { return nil }
 func (m *mockMenuController) GetStatus() (map[string]string, error) {
 	return map[string]string{"active_notifiers": "2"}, nil
 }
