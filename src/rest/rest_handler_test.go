@@ -276,3 +276,33 @@ func TestNotifHandlerOpenMFEBundleEndpoints(t *testing.T) {
 		}
 	}
 }
+
+func TestNotifHandlerBearerAuthGuard(t *testing.T) {
+	h := NewRESTHandler(&mockNotifControl{}, &mockNotifLogger{})
+	h.SetAPIToken("notif-secret-token")
+
+	// 1. /api/v1/status remains public
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	statusRR := httptest.NewRecorder()
+	h.Handler().ServeHTTP(statusRR, statusReq)
+	if statusRR.Code != http.StatusOK {
+		t.Fatalf("expected public /api/v1/status to return 200, got %d", statusRR.Code)
+	}
+
+	// 2. POST /api/v1/notif/test without token must return 401
+	unauthReq := httptest.NewRequest(http.MethodPost, "/api/v1/notif/test", strings.NewReader(`{"level":"INFO","title":"Test","message":"Hello"}`))
+	unauthRR := httptest.NewRecorder()
+	h.Handler().ServeHTTP(unauthRR, unauthReq)
+	if unauthRR.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized without Bearer token, got %d", unauthRR.Code)
+	}
+
+	// 3. POST /api/v1/notif/test with valid Bearer token succeeds with 200
+	authReq := httptest.NewRequest(http.MethodPost, "/api/v1/notif/test", strings.NewReader(`{"level":"INFO","title":"Test","message":"Hello"}`))
+	authReq.Header.Set("Authorization", "Bearer notif-secret-token")
+	authRR := httptest.NewRecorder()
+	h.Handler().ServeHTTP(authRR, authReq)
+	if authRR.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK with valid Bearer token, got %d", authRR.Code)
+	}
+}

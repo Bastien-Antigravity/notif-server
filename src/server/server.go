@@ -21,6 +21,9 @@ package server
 
 import (
 	"fmt"
+	"net"
+	"os"
+	"strings"
 	"sync"
 
 	"github.com/Bastien-Antigravity/notif-server/src/core"
@@ -32,7 +35,10 @@ import (
 	"github.com/Bastien-Antigravity/microservice-toolbox/go/pkg/network"
 	factory "github.com/Bastien-Antigravity/safe-socket"
 	socket_interfaces "github.com/Bastien-Antigravity/safe-socket/src/interfaces"
+	socket_models "github.com/Bastien-Antigravity/safe-socket/src/models"
 	"github.com/Bastien-Antigravity/universal-logger/src/interfaces"
+
+	"google.golang.org/grpc"
 )
 
 // -----------------------------------------------------------------------------
@@ -96,6 +102,19 @@ func (s *Server) Stop() {
 
 // -----------------------------------------------------------------------------
 
+func hasProvisionedNotifTLSKeypair(localTLS toolbox_config.LocalTLSConfig) bool {
+	certPath := strings.TrimSpace(localTLS.CertFile)
+	keyPath := strings.TrimSpace(localTLS.KeyFile)
+	if certPath == "" || keyPath == "" {
+		return false
+	}
+	certInfo, certErr := os.Stat(certPath)
+	keyInfo, keyErr := os.Stat(keyPath)
+	return certErr == nil && !certInfo.IsDir() && keyErr == nil && !keyInfo.IsDir()
+}
+
+// -----------------------------------------------------------------------------
+
 // Start listens for incoming TCP and gRPC connections.
 func (s *Server) Start() error {
 	// 1. Resolve TCP address from config using Toolbox
@@ -105,10 +124,30 @@ func (s *Server) Start() error {
 		return fmt.Errorf("failed to resolve bind address: %w", err)
 	}
 
+	localTLS := s.AppConfig.GetLocalTLSConfig("notif_server")
+	tlsMode := strings.TrimSpace(s.AppConfig.GetLocalString("tls.mode"))
+	if tlsMode == "" {
+		tlsMode = strings.TrimSpace(os.Getenv("BASTIEN_TLS_MODE"))
+	}
+
 	// 2. Prepare and start gRPC Server if configured
 	if grpcAddr, err := s.AppConfig.GetGRPCListenAddr("notif_server"); err == nil && grpcAddr != "" {
+		bindHost, _, splitErr := net.SplitHostPort(grpcAddr)
+		if splitErr != nil {
+			bindHost = grpcAddr
+		}
+		dynCreds, credErr := network.NewDynamicTransportCredentials(bindHost, network.TLSPolicy{
+			Enabled:  hasProvisionedNotifTLSKeypair(localTLS),
+			Mode:     tlsMode,
+			LocalTLS: localTLS,
+		})
+		if credErr != nil {
+			s.Logger.Error("Failed to initialize gRPC dynamic TLS credentials: %v", credErr)
+			return fmt.Errorf("failed to initialize gRPC dynamic TLS credentials: %w", credErr)
+		}
+
 		s.grpcMu.Lock()
-		s.grpcSrv = network.NewGRPCServerWithLogger(grpcAddr, s.Logger)
+		s.grpcSrv = network.NewGRPCServerWithLogger(grpcAddr, s.Logger, grpc.Creds(dynCreds))
 		proto_msg.RegisterNotifServiceServer(s.grpcSrv.Server, NewGRPCIngestServer(s.Notifier))
 		controlImpl := grpc_control.NewControlService(s.Controller, s.Logger)
 		grpc_control.RegisterNotifControlServiceServer(s.grpcSrv.Server, controlImpl)
@@ -125,8 +164,15 @@ func (s *Server) Start() error {
 		s.Logger.Debug("gRPC address not configured for notif_server; skipping gRPC listener: %v", err)
 	}
 
-	// 3. Start TCP Server with hybrid deployment-aware idle timeout (10m local / 3m Docker)
-	sock, err := factory.CreateHybrid("tcp-hello", tcpAddr, "", "server", true)
+	// 3. Start dual-mode auto-hello TCP Server (local plaintext tcp-hello + remote mTLS tls-hello on one port)
+	sockCfg := socket_models.NewHybridSocketConfig("auto-hello", "server", "", socket_models.IsDockerRuntime())
+	sockCfg.CertFile = localTLS.CertFile
+	sockCfg.KeyFile = localTLS.KeyFile
+	sockCfg.CAFile = localTLS.CAFile
+	sockCfg.VerifyClient = localTLS.VerifyClient
+	sockCfg.TLSMode = tlsMode
+
+	sock, err := factory.CreateWithConfig("auto-hello:notif-server", tcpAddr, sockCfg, "server", true)
 	if err != nil {
 		return err
 	}

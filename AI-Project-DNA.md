@@ -1,7 +1,3 @@
-# Metadata
-- Version: 0.0.1
-- Classification: Level 1 Microservice
-
 ---
 microservice: notif-server
 type: note
@@ -12,7 +8,12 @@ tags:
 - '#state/active'
 - '#zone/3-fleet'
 ---
+
 # 🧬 Project DNA: notif-server
+
+## Metadata
+- Version: 0.0.1
+- Classification: Level 1 Microservice
 
 ## 🎯 High-Level Intent (BDD)
 - **Goal**: Centralized notification gateway for the microservice fleet.

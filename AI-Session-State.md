@@ -20,3 +20,13 @@ Status: Active / Ready
 - Extracted `NotifController` into `src/interfaces/controller.go` and DTOs into `src/models/` (`status.go`, `metrics.go`), eliminating `I*` alias shims.
 - Moved gRPC `NotifServiceServer` adapter (`GRPCIngestServer`) into `src/server/grpc_ingest.go` and relocated integration test from `cmd/test/` to `tests/integration_test.go`.
 - Verified: `go vet ./...`, `go test -race ./...`, `make build`, `GOWORK=off go build ./...`, `validate-compliance notif-server --strict-imports --strict-lean` (`ALL CLEAR`).
+
+---
+
+## 2026-12-06 — Hybrid Distributed Security Phase 3 (`auto-hello`, gRPC mTLS & REST Guard)
+- Switched `src/server/server.go` (`:1026`) to dual-mode `"auto-hello:notif-server"` and wired `network.NewDynamicTransportCredentials` onto gRPC (`:1027`).
+- Added constant-time Bearer/`X-API-Key`/mTLS authorization guard to `src/rest/rest_handler.go` (`:1029`) while keeping `/static/*`, `/api/v1/status`, and `/api/v1/contracts` public; added `TestNotifHandlerBearerAuthGuard`.
+- Verified `go test -race ./...` and `validate-compliance notif-server --strict-imports --strict-lean` (`ALL CLEAR`, 0 removed tests).
+
+## 2026-12-07 — Native `auto` Mode Pre-Populated TLS Keypair Existence Check
+- Updated `src/server/server.go` (`hasProvisionedNotifTLSKeypair`) so gRPC `DynamicTransportCredentials` sets `Enabled: true` only when pre-populated `local.notif_server.tls` files exist on disk in `auto` mode (while `strict`/`remote_only` still fail fast), and rebuilt `bin/notif-server`.
