@@ -30,3 +30,6 @@ Status: Active / Ready
 
 ## 2026-12-07 — Native `auto` Mode Pre-Populated TLS Keypair Existence Check
 - Updated `src/server/server.go` (`hasProvisionedNotifTLSKeypair`) so gRPC `DynamicTransportCredentials` sets `Enabled: true` only when pre-populated `local.notif_server.tls` files exist on disk in `auto` mode (while `strict`/`remote_only` still fail fast), and rebuilt `bin/notif-server`.
+
+## 2026-12-09 — Reproducible Lockfile-Exact Docker Build
+- Refactored `Dockerfile` to drop floating `git clone -b develop` sibling clones, `ARG FLEET_SYNC_SHA`, and `go work init`, building directly from committed `go.mod`/`go.sum` with `ENV GOPRIVATE="github.com/Bastien-Antigravity/*" GOWORK=off`, `go mod download && go mod verify`, optional BuildKit `fleet_token` secret mount, and `CGO_ENABLED=0 GOOS=linux go build -trimpath` (preserving `ServerVersion` ldflag).
