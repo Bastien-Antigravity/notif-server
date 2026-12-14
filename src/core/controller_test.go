@@ -264,7 +264,7 @@ func TestConcurrentControllerUpdatesPreserveAllProviders(t *testing.T) {
 
 func TestInitDefaultProvidersPreservedAcrossControllerUpdates(t *testing.T) {
 	ac := newIsolatedTestConfig(t)
-	ac.Capabilities["notif_server"] = map[string]interface{}{
+	ac.SetCapability("notif_server", map[string]interface{}{
 		"ip":        "127.0.0.1",
 		"port":      "1026",
 		"grpc_ip":   "127.0.0.1",
@@ -273,7 +273,7 @@ func TestInitDefaultProvidersPreservedAcrossControllerUpdates(t *testing.T) {
 		"token":     "123456:DEFAULT_TELEGRAM_TOKEN",
 		"chat_id":   "-100999888777",
 		"url":       "https://api.telegram.org",
-	}
+	})
 
 	n := NewNotifier(ac, &testNotifierLogger{}, "DefaultProviderPreserveTest")
 	defer n.Stop()
