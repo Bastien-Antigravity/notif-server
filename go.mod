@@ -4,9 +4,9 @@ go 1.25.8
 
 require (
 	capnproto.org/go/capnp/v3 v3.1.0-alpha.2
-	github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261214161934-1eb92a6a9b15
+	github.com/Bastien-Antigravity/microservice-toolbox v0.0.2-0.20261216230156-ff7f1fbfc3fe
 	github.com/Bastien-Antigravity/safe-socket v0.0.2-0.20261216225131-e39acea0d9e7
-	github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261216225526-48ee2328b46c
+	github.com/Bastien-Antigravity/universal-logger v0.0.2-0.20261216230229-eb7c8425d30d
 	github.com/stretchr/testify v1.11.1
 	google.golang.org/grpc v1.81.1
 	google.golang.org/protobuf v1.36.11
