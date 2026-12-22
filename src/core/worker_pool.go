@@ -97,6 +97,109 @@ func (notifier *Notifier) startSenderWorkerLocked(tag string, sender interfaces.
 
 // -----------------------------------------------------------------------------
 
+const (
+	burstCoalesceWatermark = 60
+	burstCoalesceMaxBatch  = 10
+	burstCoalesceMaxChars  = 3500
+	dropWarnInterval       = 5 * time.Second
+)
+
+// -----------------------------------------------------------------------------
+
+// coalesceQueuedBurst drains and deduplicates compatible queued alerts under high
+// burst pressure while preserving attachments, FALLBACK items, and order via carryover.
+func coalesceQueuedBurst(first *utils.NotifMessage, queue <-chan *utils.NotifMessage, maxBatch, maxChars int) (*utils.NotifMessage, *utils.NotifMessage) {
+	if first == nil || first.Attachment != "" || first.Level == "FALLBACK" || maxBatch <= 1 {
+		return first, nil
+	}
+
+	type burstEntry struct {
+		text  string
+		count int
+	}
+
+	firstText := strings.TrimSpace(first.Message)
+	entries := []burstEntry{{text: firstText, count: 1}}
+	indexByText := map[string]int{firstText: 0}
+	totalCount := 1
+	estimatedChars := len(firstText)
+	var carryover *utils.NotifMessage
+
+	for totalCount < maxBatch {
+		select {
+		case next, ok := <-queue:
+			if !ok {
+				goto done
+			}
+			if next == nil {
+				continue
+			}
+			if next.Attachment != "" || next.Level == "FALLBACK" || next.Level != first.Level {
+				carryover = next
+				goto done
+			}
+			nextText := strings.TrimSpace(next.Message)
+			if idx, exists := indexByText[nextText]; exists {
+				entries[idx].count++
+				totalCount++
+				continue
+			}
+			addedLen := len(nextText) + 5 // "\n---\n"
+			if maxChars > 0 && estimatedChars+addedLen > maxChars {
+				carryover = next
+				goto done
+			}
+			indexByText[nextText] = len(entries)
+			entries = append(entries, burstEntry{text: nextText, count: 1})
+			estimatedChars += addedLen
+			totalCount++
+		default:
+			goto done
+		}
+	}
+
+done:
+	if totalCount == 1 {
+		return first, carryover
+	}
+
+	parts := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.count > 1 {
+			parts = append(parts, fmt.Sprintf("%s (x%d)", entry.text, entry.count))
+		} else {
+			parts = append(parts, entry.text)
+		}
+	}
+
+	merged := *first
+	merged.Message = fmt.Sprintf("[Burst Summary: %d notifications]\n%s", totalCount, strings.Join(parts, "\n---\n"))
+	return &merged, carryover
+}
+
+// -----------------------------------------------------------------------------
+
+func (notifier *Notifier) logQueueDropWarning(tag string) {
+	now := time.Now().UnixNano()
+	last := notifier.lastDropWarnUnixNano.Load()
+	if last != 0 && (now-last) < dropWarnInterval.Nanoseconds() {
+		notifier.suppressedDropWarns.Add(1)
+		return
+	}
+	if !notifier.lastDropWarnUnixNano.CompareAndSwap(last, now) {
+		notifier.suppressedDropWarns.Add(1)
+		return
+	}
+	suppressed := notifier.suppressedDropWarns.Swap(0)
+	if suppressed > 0 {
+		notifier.Logger.Warning("[%s] Worker queue full! Dropping notification to prevent OOM (suppressed %d additional drop warnings).", tag, suppressed)
+		return
+	}
+	notifier.Logger.Warning("[%s] Worker queue full! Dropping notification to prevent OOM.", tag)
+}
+
+// -----------------------------------------------------------------------------
+
 func (notifier *Notifier) startSenderWorker(tag string, sender interfaces.NotifSender, queue chan *utils.NotifMessage, metrics *models.SenderMetrics) {
 	if isNilSender(sender) {
 		return
@@ -111,7 +214,7 @@ func (notifier *Notifier) startSenderWorker(tag string, sender interfaces.NotifS
 		timeout = 30 * time.Second
 	}
 
-	for msg := range queue {
+	deliver := func(msg *utils.NotifMessage) {
 		isFallbackMsg := msg.Level == "FALLBACK"
 		attemptTimeout := timeout
 		sourceName := notifier.Name
@@ -130,31 +233,44 @@ func (notifier *Notifier) startSenderWorker(tag string, sender interfaces.NotifS
 			}
 			if isFallbackMsg {
 				notifier.Logger.Error("[%s] Fallback alert delivery failed: %v", tag, err)
-				continue
+				return
 			}
 			notifier.Logger.Error("[%s] Dispatch failed: %v", tag, err)
 			notifier.enqueueFallbackAlert(tag, msg, err)
-		} else {
-			if metrics != nil {
-				metrics.RecordSuccess()
-			}
-			if toolbox_wiretap.IsEnabled() {
-				toolbox_wiretap.RecordEvent(
-					"notif_server",
-					tag,
-					"HTTP",
-					"ProviderDispatch",
-					"SendMessage",
-					"external",
-					"outbound",
-					msg.Level,
-					len(msg.Message),
-					0,
-					false,
-					true,
-				)
-			}
+			return
 		}
+
+		if metrics != nil {
+			metrics.RecordSuccess()
+		}
+		if toolbox_wiretap.IsEnabled() {
+			toolbox_wiretap.RecordEvent(
+				"notif_server",
+				tag,
+				"HTTP",
+				"ProviderDispatch",
+				"SendMessage",
+				"external",
+				"outbound",
+				msg.Level,
+				len(msg.Message),
+				0,
+				false,
+				true,
+			)
+		}
+	}
+
+	for msg := range queue {
+		if len(queue) >= burstCoalesceWatermark {
+			batch, carryover := coalesceQueuedBurst(msg, queue, burstCoalesceMaxBatch, burstCoalesceMaxChars)
+			deliver(batch)
+			if carryover != nil {
+				deliver(carryover)
+			}
+			continue
+		}
+		deliver(msg)
 	}
 }
 
@@ -343,7 +459,7 @@ func (notifier *Notifier) dispatchMessage(recvNotifMessage *utils.NotifMessage, 
 					if m, ok := notifier.senderMetrics[tag]; ok {
 						m.RecordDrop()
 					}
-					notifier.Logger.Warning("[%s] Worker queue full! Dropping notification to prevent OOM.", tag)
+					notifier.logQueueDropWarning(tag)
 				}
 			}
 		} else {

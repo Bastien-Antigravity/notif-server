@@ -61,6 +61,8 @@ type Notifier struct {
 	stopOnce             sync.Once
 	isStopping           bool
 	droppedIngestion     atomic.Uint64
+	lastDropWarnUnixNano atomic.Int64
+	suppressedDropWarns  atomic.Uint64
 	dispatchTimeout      time.Duration
 	processWg            sync.WaitGroup
 	workersWg            sync.WaitGroup

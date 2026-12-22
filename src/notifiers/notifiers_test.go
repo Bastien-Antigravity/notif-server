@@ -710,3 +710,53 @@ func TestDiscordAndMatrixRedactWebhookURLFromErrors(t *testing.T) {
 	assert.NotContains(t, mRedacted.Error(), "MATRIX_SECRET_999")
 	assert.Contains(t, mRedacted.Error(), "[REDACTED_WEBHOOK_URL]")
 }
+
+// -----------------------------------------------------------------------------
+
+func TestTelegramNotifier_429HonorsRetryAfter(t *testing.T) {
+	// 1. Direct parser unit checks (header, JSON parameters.retry_after, and 15s cap)
+	respHeader := &http.Response{Header: http.Header{"Retry-After": []string{"3"}}}
+	d, ok := parseTelegramRetryAfter(respHeader, nil)
+	require.True(t, ok)
+	assert.Equal(t, 3*time.Second, d)
+
+	dCap, ok := parseTelegramRetryAfter(nil, []byte(`{"ok":false,"error_code":429,"parameters":{"retry_after":99}}`))
+	require.True(t, ok)
+	assert.Equal(t, telegramMaxRetryAfter, dCap)
+
+	// 2. End-to-end HTTP 429 retry_after -> 200 OK
+	var attempts int
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		attempts++
+		cur := attempts
+		mu.Unlock()
+		if cur == 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"ok":false,"error_code":429,"parameters":{"retry_after":1}}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	logger := &mockTestLogger{}
+	sender, err := NewTelegramSender(map[string]string{
+		"TOKEN":  "123456:TEST_TOKEN",
+		"CHATID": "-100123456789",
+		"URL":    srv.URL,
+	}, "tg_429", logger, nil)
+	require.NoError(t, err)
+	require.NotNil(t, sender)
+
+	start := time.Now()
+	err = sender.SendMessage(context.Background(), "burst alert", "", "test")
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	assert.Equal(t, 2, attempts)
+	assert.GreaterOrEqual(t, elapsed, 900*time.Millisecond, "must honor retry_after=1s before retrying")
+}

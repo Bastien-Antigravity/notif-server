@@ -33,3 +33,7 @@ Status: Active / Ready
 
 ## 2026-12-09 — Reproducible Lockfile-Exact Docker Build
 - Refactored `Dockerfile` to drop floating `git clone -b develop` sibling clones, `ARG FLEET_SYNC_SHA`, and `go work init`, building directly from committed `go.mod`/`go.sum` with `ENV GOPRIVATE="github.com/Bastien-Antigravity/*" GOWORK=off`, `go mod download && go mod verify`, optional BuildKit `fleet_token` secret mount, and `CGO_ENABLED=0 GOOS=linux go build -trimpath` (preserving `ServerVersion` ldflag).
+
+
+## 2026-12-22 — Telegram HTTP 429 Retry-After, Burst Coalescing & Shared gRPC TLS Helper (Mission: `ECOSYSTEM-STABILIZATION-2026-12-22`)
+- Added `parseTelegramRetryAfter` (honoring `Retry-After` header and JSON `parameters.retry_after`, capped at `15s`) in `src/notifiers/telegram.go`, high-watermark (`>= 60`) `coalesceQueuedBurst` deduplication and 5s drop-warning throttling in `src/core/worker_pool.go` / `notifier.go`, and adopted `network.ResolveAppConfigTLSPolicy` / `network.NewAppConfigServerCredentialsOption` in `src/server/server.go` (`go test -race` green across `notifiers`, `core`, and `server`).

@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,8 @@ import (
 
 	log_interfaces "github.com/Bastien-Antigravity/universal-logger/src/interfaces"
 )
+
+const telegramMaxRetryAfter = 15 * time.Second
 
 type TelegramSender struct {
 	tag      string
@@ -137,6 +140,41 @@ func (ts *TelegramSender) redactError(err error) error {
 
 // -----------------------------------------------------------------------------
 
+// parseTelegramRetryAfter inspects HTTP Retry-After headers and Telegram JSON
+// parameters.retry_after on HTTP 429 responses, clamping waits to telegramMaxRetryAfter.
+func parseTelegramRetryAfter(resp *http.Response, body []byte) (time.Duration, bool) {
+	if resp != nil {
+		if rawHeader := strings.TrimSpace(resp.Header.Get("Retry-After")); rawHeader != "" {
+			if secs, err := strconv.Atoi(rawHeader); err == nil && secs > 0 {
+				wait := time.Duration(secs) * time.Second
+				if wait > telegramMaxRetryAfter {
+					wait = telegramMaxRetryAfter
+				}
+				return wait, true
+			}
+		}
+	}
+
+	if len(body) > 0 {
+		var payload struct {
+			Parameters struct {
+				RetryAfter int `json:"retry_after"`
+			} `json:"parameters"`
+		}
+		if err := json.Unmarshal(body, &payload); err == nil && payload.Parameters.RetryAfter > 0 {
+			wait := time.Duration(payload.Parameters.RetryAfter) * time.Second
+			if wait > telegramMaxRetryAfter {
+				wait = telegramMaxRetryAfter
+			}
+			return wait, true
+		}
+	}
+
+	return 0, false
+}
+
+// -----------------------------------------------------------------------------
+
 func (ts *TelegramSender) SendMessage(ctx context.Context, msg, notUsed, notUsedAlso string) error {
 	ts.logger.Debug("[%s] Sending notification to Telegram...", ts.tag)
 
@@ -165,19 +203,29 @@ func (ts *TelegramSender) SendMessage(ctx context.Context, msg, notUsed, notUsed
 		}
 		req.Header.Set("Content-Type", "application/json")
 
+		waitDur := backoff
 		httpsResp, err := ts.client.Do(req)
 		if err == nil && httpsResp != nil {
-			_, _ = io.Copy(io.Discard, httpsResp.Body)
-			httpsResp.Body.Close()
 			if httpsResp.StatusCode == http.StatusOK {
+				_, _ = io.Copy(io.Discard, httpsResp.Body)
+				httpsResp.Body.Close()
 				ts.logger.Info("[%s] Notification delivered successfully to Telegram", ts.tag)
 				return nil
 			}
+			bodyBytes, _ := io.ReadAll(io.LimitReader(httpsResp.Body, 4096))
+			_, _ = io.Copy(io.Discard, httpsResp.Body)
+			httpsResp.Body.Close()
+
 			lastErr = fmt.Errorf("unexpected http status (telegram): %d", httpsResp.StatusCode)
 
-			if httpsResp.StatusCode >= 400 && httpsResp.StatusCode < 500 && httpsResp.StatusCode != 429 {
+			if httpsResp.StatusCode >= 400 && httpsResp.StatusCode < 500 && httpsResp.StatusCode != http.StatusTooManyRequests {
 				ts.logger.Error("[%s] Non-retryable HTTP error from Telegram: %d", ts.tag, httpsResp.StatusCode)
 				return lastErr
+			}
+			if httpsResp.StatusCode == http.StatusTooManyRequests {
+				if retryAfter, ok := parseTelegramRetryAfter(httpsResp, bodyBytes); ok && retryAfter > waitDur {
+					waitDur = retryAfter
+				}
 			}
 		} else {
 			if ctx.Err() != nil {
@@ -186,13 +234,13 @@ func (ts *TelegramSender) SendMessage(ctx context.Context, msg, notUsed, notUsed
 			lastErr = ts.redactError(fmt.Errorf("failed to post http request (telegram): %w", err))
 		}
 
-		ts.logger.Warning("[%s] Telegram delivery attempt %d failed: %v. Retrying in %v...", ts.tag, i+1, lastErr, backoff)
+		ts.logger.Warning("[%s] Telegram delivery attempt %d failed: %v. Retrying in %v...", ts.tag, i+1, lastErr, waitDur)
 
 		if i < maxRetries-1 {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(backoff):
+			case <-time.After(waitDur):
 				backoff *= 2
 			}
 		}
